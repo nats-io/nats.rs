@@ -1170,6 +1170,30 @@ pub async fn connect_with_options<A: ToServerAddrs>(
     addrs: A,
     options: ConnectOptions,
 ) -> Result<Client, ConnectError> {
+    connect_with_options_owned(addrs, options)
+        .await
+        .map(|(client, _tasks)| client)
+}
+
+/// Original connection-handler and event-dispatch jobs.
+///
+/// Retain and observe each handle to establish that job's actual completion or failure. Dropping
+/// the handles preserves ordinary detached behavior; a drain enqueue or Closed event is not a
+/// join. Cancelling an observer must not drop or abort an original handle that still needs joining.
+#[derive(Debug)]
+pub struct ConnectionTasks {
+    pub connection: task::JoinHandle<()>,
+    pub events: task::JoinHandle<()>,
+}
+
+/// Connect using the ordinary configuration and return both actual spawned jobs.
+///
+/// The caller owns shutdown ordering and must settle its own subscribers and pending operations
+/// before draining the client and joining these jobs. This does not change reconnect behavior.
+pub async fn connect_with_options_owned<A: ToServerAddrs>(
+    addrs: A,
+    options: ConnectOptions,
+) -> Result<(Client, ConnectionTasks), ConnectError> {
     let ping_period = options.ping_interval;
 
     let (events_tx, mut events_rx) = mpsc::channel(128);
@@ -1233,7 +1257,7 @@ pub async fn connect_with_options<A: ToServerAddrs>(
         options.skip_subject_validation,
     );
 
-    task::spawn(async move {
+    let events = task::spawn(async move {
         while let Some(event) = events_rx.recv().await {
             tracing::info!("event: {}", event);
             if let Some(event_callback) = &options.event_callback {
@@ -1242,7 +1266,7 @@ pub async fn connect_with_options<A: ToServerAddrs>(
         }
     });
 
-    task::spawn(async move {
+    let connection = task::spawn(async move {
         if connection.is_none() && options.retry_on_initial_connect {
             let (info, connection_ok) = match connector.connect().await {
                 Ok((info, connection)) => (info, connection),
@@ -1260,7 +1284,7 @@ pub async fn connect_with_options<A: ToServerAddrs>(
         connection_handler.process(&mut receiver).await
     });
 
-    Ok(client)
+    Ok((client, ConnectionTasks { connection, events }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1434,6 +1458,7 @@ impl From<io::Error> for ConnectError {
 /// ```
 #[derive(Debug)]
 pub struct Subscriber {
+    unsubscribe_on_drop: bool,
     sid: u64,
     receiver: mpsc::Receiver<Message>,
     sender: mpsc::Sender<Command>,
@@ -1446,6 +1471,7 @@ impl Subscriber {
         receiver: mpsc::Receiver<Message>,
     ) -> Subscriber {
         Subscriber {
+            unsubscribe_on_drop: true,
             sid,
             sender,
             receiver,
@@ -1556,6 +1582,17 @@ impl Subscriber {
 
         Ok(())
     }
+
+    /// Queue the original drain without scheduling another unsubscribe operation at Drop.
+    ///
+    /// The caller must retain this subscriber through local closure and any required ordered
+    /// server barrier. This method observes enqueue only, not server completion or client/job
+    /// shutdown. A failed enqueue retains ordinary best-effort Drop behavior.
+    pub async fn drain_owned(&mut self) -> Result<(), UnsubscribeError> {
+        self.drain().await?;
+        self.unsubscribe_on_drop = false;
+        Ok(())
+    }
 }
 
 #[derive(Error, Debug, PartialEq)]
@@ -1576,6 +1613,9 @@ fn drop_unsubscribe_command(sid: u64) -> Command {
 impl Drop for Subscriber {
     fn drop(&mut self) {
         self.receiver.close();
+        if !self.unsubscribe_on_drop {
+            return;
+        }
         // Best-effort unsubscribe. `Drop` can run outside a Tokio runtime (unwinding, teardown,
         // plain threads), so start with synchronous `try_send` and only spawn an async retry when
         // the command channel is full and a runtime is available.
@@ -2481,5 +2521,101 @@ mod tests {
         // So is a request that may have been abandoned.
         let _pending = insert_pending(&mut multiplexer, "pending".to_owned());
         assert!(multiplexer.is_prunable());
+    }
+}
+
+#[cfg(test)]
+mod owned_lifecycle_tests {
+    use super::*;
+    use futures_util::{FutureExt, StreamExt};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn owned_connection_keeps_original_event_job_across_a_lost_join_observer() {
+        let server = nats_server::run_basic_server();
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (arrived, resume) = (entered.clone(), release.clone());
+        let options = ConnectOptions::new().event_callback(move |event| {
+            let (arrived, resume) = (arrived.clone(), resume.clone());
+            async move {
+                if matches!(event, Event::Closed) {
+                    arrived.notify_one();
+                    resume.notified().await;
+                }
+            }
+        });
+        let (client, mut tasks) = connect_with_options_owned(server.client_url(), options)
+            .await
+            .unwrap();
+        let original_event_job = tasks.events.id();
+        client.drain().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), &mut tasks.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !tasks.events.is_finished(),
+            "Closed does not mean the event job ended"
+        );
+        assert!((&mut tasks.events).now_or_never().is_none());
+        assert_eq!(tasks.events.id(), original_event_job);
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), &mut tasks.events)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn owned_connection_reports_the_actual_event_callback_panic() {
+        let server = nats_server::run_basic_server();
+        let options = ConnectOptions::new().event_callback(|event| async move {
+            if matches!(event, Event::Closed) {
+                panic!("intentional callback failure");
+            }
+        });
+        let (client, mut tasks) = connect_with_options_owned(server.client_url(), options)
+            .await
+            .unwrap();
+        client.drain().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), &mut tasks.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), &mut tasks.events)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            error.is_panic(),
+            "a Closed event must not conceal callback failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn owned_subscriber_drain_does_not_schedule_another_drop_unsubscribe() {
+        let (sender, mut commands) = mpsc::channel(1);
+        let (messages, receiver) = mpsc::channel(1);
+        let mut subscriber = Subscriber::new(42, sender.clone(), receiver);
+        subscriber.drain_owned().await.unwrap();
+        assert!(matches!(
+            commands.recv().await,
+            Some(Command::Drain { sid: Some(42) })
+        ));
+        drop(messages);
+        assert!(subscriber.next().await.is_none());
+        // Drop outside Tokio must neither schedule a retry nor queue a second operation.
+        std::thread::spawn(move || drop(subscriber)).join().unwrap();
+        assert!(matches!(
+            commands.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        drop(sender);
+        assert!(commands.recv().await.is_none());
     }
 }
