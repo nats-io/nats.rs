@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use crate::jetstream::stream::Info;
 
-/// Represents status information about a key value store bucket
+/// Represents status information about a key-value store bucket
 #[derive(Debug)]
 pub struct Status {
     pub info: Info,

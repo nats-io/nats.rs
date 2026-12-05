@@ -549,7 +549,7 @@ impl Store {
         self.entry_maybe_revision(key, Some(revision)).await
     }
 
-    /// Creates a [futures_util::Stream] over [Entries][Entry]  a given key in the bucket, which yields
+    /// Creates a [futures_util::Stream] over [Entries][Entry] for a given key in the bucket, yielding
     /// values whenever there are changes for that key.
     ///
     /// # Examples
@@ -579,7 +579,7 @@ impl Store {
             .await
     }
 
-    /// Creates a [futures_util::Stream] over [Entries][Entry] in the bucket, which yields
+    /// Creates a [futures_util::Stream] over [Entries][Entry] in the bucket, yielding
     /// values whenever there are changes for given keys.
     ///
     /// # Examples
@@ -654,7 +654,7 @@ impl Store {
         .await
     }
 
-    /// Creates a [futures_util::Stream] over [Entries][Entry]  a given key in the bucket, which yields
+    /// Creates a [futures_util::Stream] over [Entries][Entry] for a given key in the bucket, yielding
     /// values whenever there are changes for that key with as well as last value.
     ///
     /// # Examples
@@ -684,7 +684,7 @@ impl Store {
             .await
     }
 
-    /// Creates a [futures_util::Stream] over [Entries][Entry]  a given keys in the bucket, which yields
+    /// Creates a [futures_util::Stream] over [Entries][Entry] for a given keys in the bucket, yielding
     /// values whenever there are changes for those keys with as well as last value.
     /// This requires server version > 2.10 as it uses consumers with multiple subject filters.
     ///
@@ -812,7 +812,7 @@ impl Store {
         })
     }
 
-    /// Creates a [futures_util::Stream] over [Entries][Entry] for all keys, which yields
+    /// Creates a [futures_util::Stream] over [Entries][Entry] for all keys, yielding
     /// values whenever there are changes in the bucket.
     ///
     /// # Examples

@@ -38,7 +38,6 @@
 //! Connect to the NATS server, publish messages and subscribe to receive messages.
 //!
 //! ```no_run
-//! use bytes::Bytes;
 //! use futures_util::StreamExt;
 //!
 //! #[tokio::main]
@@ -97,10 +96,7 @@
 //! Connect to the NATS server, subscribe to a subject and receive messages.
 //!
 //! ```no_run
-//! # use bytes::Bytes;
 //! # use futures_util::StreamExt;
-//! # use std::error::Error;
-//! # use std::time::Instant;
 //! # #[tokio::main]
 //! # async fn main() -> Result<(), async_nats::Error> {
 //! // Connect to the NATS server
@@ -162,7 +158,7 @@
 //! let client = async_nats::connect("demo.nats.io").await?;
 //! // Create a JetStream context.
 //! let jetstream = async_nats::jetstream::new(client);
-//! // Access an existing key-value.
+//! // Access an existing object store.
 //! let kv = jetstream.get_object_store("store").await?;
 //! # Ok(())
 //! # }
@@ -1402,8 +1398,8 @@ impl Display for ConnectErrorKind {
     }
 }
 
-/// Returned when initial connection fails.
-/// To be enumerate over the variants, call [ConnectError::kind].
+/// Returned when the initial connection fails.
+/// To iterate over the variants, call [ConnectError::kind].
 pub type ConnectError = error::Error<ConnectErrorKind>;
 
 impl From<io::Error> for ConnectError {
