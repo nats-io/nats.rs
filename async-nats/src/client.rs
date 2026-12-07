@@ -26,18 +26,22 @@ use bytes::Bytes;
 use futures_util::future::TryFutureExt;
 use futures_util::{Sink, SinkExt as _, StreamExt};
 use portable_atomic::AtomicU64;
-use regex::Regex;
 use std::fmt::Display;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::sync::LazyLock;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::PollSender;
 
-static VERSION_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\Av?([0-9]+)\.?([0-9]+)?\.?([0-9]+)?").unwrap());
+/// Whether the server version `version` is at least `major.minor.patch`. The version comes
+/// from the server: one the connector cannot parse counts as not compatible.
+fn server_version_at_least(version: &str, major: i64, minor: i64, patch: i64) -> bool {
+    crate::connector::parse_server_version(version).is_some_and(|(a, b, c)| {
+        (i128::from(a), i128::from(b), i128::from(c))
+            >= (i128::from(major), i128::from(minor), i128::from(patch))
+    })
+}
 
 /// An error returned from the [`Client::publish`], [`Client::publish_with_headers`],
 /// [`Client::publish_with_reply`] or [`Client::publish_with_reply_and_headers`] functions.
@@ -401,27 +405,7 @@ impl Client {
     pub fn is_server_compatible(&self, major: i64, minor: i64, patch: i64) -> bool {
         let info = self.server_info();
 
-        let server_version_captures = match VERSION_RE.captures(&info.version) {
-            Some(captures) => captures,
-            None => return false,
-        };
-
-        let server_major = server_version_captures
-            .get(1)
-            .map(|m| m.as_str().parse::<i64>().unwrap())
-            .unwrap();
-
-        let server_minor = server_version_captures
-            .get(2)
-            .map(|m| m.as_str().parse::<i64>().unwrap())
-            .unwrap();
-
-        let server_patch = server_version_captures
-            .get(3)
-            .map(|m| m.as_str().parse::<i64>().unwrap())
-            .unwrap();
-
-        (server_major, server_minor, server_patch) >= (major, minor, patch)
+        server_version_at_least(&info.version, major, minor, patch)
     }
 
     /// Publish a [Message] to a given subject.
@@ -964,9 +948,35 @@ impl Client {
     /// Per-server state (failed attempt count, connection history) is preserved
     /// for servers that appear in both the old and new pools.
     ///
+    /// A server given in the pool is a configured server, also when the client discovered
+    /// it from the cluster: its certificate is verified as configured, not against a name
+    /// learned through discovery. One the client learned over TLS keeps TLS as long as
+    /// every pool given since lists it, unless
+    /// [`ConnectOptions::tls_optional`](crate::ConnectOptions::tls_optional) is set: each
+    /// URL is then dialed with its own scheme. A pool that leaves a server out drops what
+    /// the client learned about it, and so does a list from the cluster that leaves out a
+    /// discovered server other than the one the client is connected to.
+    /// [`Client::server_pool`] lists a discovered server the client learned over TLS with a
+    /// `tls://` or `wss://` URL, so a pool made from that list keeps TLS for it; without
+    /// `tls_optional`, that URL then asks for TLS, as below.
+    ///
     /// This also resets the global reconnection attempt counter, so any
     /// progress toward [`ConnectOptions::max_reconnects`](crate::ConnectOptions::max_reconnects)
     /// is cleared.
+    ///
+    /// A `tls://` or `wss://` URL in the pool makes the client ask for TLS, as the same URL
+    /// does at connect: from the next attempt on, every server is dialed with TLS, the
+    /// other URLs of the pool and the servers discovered from the cluster included. The
+    /// current connection is not closed. A later pool without such a URL does not turn TLS
+    /// off. With [`ConnectOptions::tls_optional`](crate::ConnectOptions::tls_optional) set,
+    /// such a URL gets TLS for itself only, as at connect.
+    ///
+    /// The pool is checked as the server list at connect is. When the client asks for TLS,
+    /// or would with the new pool, a `ws://` URL is refused with
+    /// [`SetServerPoolErrorKind::Configuration`], and so is a pool that asks for TLS in a
+    /// build without the `native-certs` feature while neither root certificates nor a
+    /// rustls client config are given; the pool and whether the client asks for TLS are left
+    /// as they were.
     ///
     /// # Examples
     /// ```no_run
@@ -1007,9 +1017,6 @@ impl Client {
 
         rx.await
             .map_err(|err| SetServerPoolError::with_source(SetServerPoolErrorKind::Send, err))?
-            .map_err(|err| {
-                SetServerPoolError::with_source(SetServerPoolErrorKind::MixedSchemes, err)
-            })
     }
 
     /// Returns a snapshot of the current server pool.
@@ -1017,6 +1024,10 @@ impl Client {
     /// The returned list includes both explicitly configured and discovered
     /// servers, along with per-server metadata such as reconnect count and
     /// connection history.
+    ///
+    /// A discovered server is listed with the transport it was learned on, `nats://` or
+    /// `ws://`, and with `tls://` or `wss://` when the client learned it over TLS, so that the
+    /// list given back to [`Client::set_server_pool`] keeps TLS for it.
     ///
     /// # Examples
     /// ```no_run
@@ -1189,6 +1200,11 @@ pub enum SetServerPoolErrorKind {
     MixedSchemes,
     /// The server pool cannot be empty.
     EmptyPool,
+    /// The pool holds a server URL this build or the client's settings cannot connect
+    /// to, or asks for TLS this build has no root certificates for, as
+    /// [`ConnectErrorKind::Configuration`](crate::ConnectErrorKind::Configuration) would
+    /// refuse it at connect. The pool is unchanged.
+    Configuration,
 }
 
 impl Display for SetServerPoolErrorKind {
@@ -1201,6 +1217,7 @@ impl Display for SetServerPoolErrorKind {
                 f,
                 "cannot mix websocket and non-websocket URLs in server pool"
             ),
+            Self::Configuration => write!(f, "configuration error"),
         }
     }
 }
@@ -1339,4 +1356,60 @@ pub struct Statistics {
     /// Number of times connection was established.
     /// Initial connect will be counted as well, then all successful reconnects.
     pub connects: AtomicU64,
+}
+
+#[cfg(test)]
+mod server_version_tests {
+    use super::server_version_at_least;
+
+    #[test]
+    fn compares_three_numbers() {
+        assert!(server_version_at_least("2.11.4", 2, 11, 4));
+        assert!(server_version_at_least("2.11.4", 2, 8, 4));
+        assert!(server_version_at_least("3.0.0", 2, 99, 99));
+        assert!(!server_version_at_least("2.11.4", 2, 11, 5));
+        assert!(!server_version_at_least("2.11.4", 2, 12, 0));
+        assert!(!server_version_at_least("2.11.4", 3, 0, 0));
+    }
+
+    #[test]
+    fn pre_release_counts_as_its_release() {
+        assert!(server_version_at_least("2.12.0-beta.1", 2, 12, 0));
+        assert!(server_version_at_least("2.12.0+build", 2, 12, 0));
+    }
+
+    #[test]
+    fn unparsable_version_is_not_compatible() {
+        // These used to panic: a missing component, and one that does not fit.
+        assert!(!server_version_at_least("2", 2, 0, 0));
+        assert!(!server_version_at_least("2.11", 2, 0, 0));
+        assert!(!server_version_at_least(
+            "99999999999999999999.0.0",
+            2,
+            0,
+            0
+        ));
+        assert!(!server_version_at_least(
+            "2.99999999999999999999.0",
+            2,
+            0,
+            0
+        ));
+        // These returned false or true before; all are refused now, as on connect.
+        assert!(!server_version_at_least("", 0, 0, 0));
+        assert!(!server_version_at_least("dev", 0, 0, 0));
+        assert!(!server_version_at_least("v2.10.0", 2, 0, 0));
+        assert!(!server_version_at_least("2.10.0.1", 2, 0, 0));
+    }
+
+    #[test]
+    fn negative_arguments_match_any_parsed_version() {
+        assert!(server_version_at_least("0.0.0", -1, 0, 0));
+        assert!(server_version_at_least(
+            "18446744073709551615.0.0",
+            i64::MAX,
+            0,
+            0
+        ));
+    }
 }
