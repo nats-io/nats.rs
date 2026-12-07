@@ -165,6 +165,11 @@ pub(crate) struct ConnectorOptions {
     pub(crate) max_reconnects: Option<usize>,
     pub(crate) local_address: Option<SocketAddr>,
     pub(crate) reconnect_to_server_callback: Option<ReconnectToServerCallback>,
+    #[cfg(feature = "websockets")]
+    pub(crate) websocket_headers: Option<http::HeaderMap>,
+    #[cfg(feature = "websockets")]
+    pub(crate) websocket_headers_callback:
+        Option<CallbackArg1<(), Result<http::HeaderMap, AuthError>>>,
 }
 
 /// Maintains a list of servers and establishes connections.
@@ -1295,11 +1300,14 @@ impl Connector {
                 } else {
                     Box::new(tcp_stream)
                 };
-                let ws = tokio_websockets::client::Builder::new()
+                let builder = tokio_websockets::client::Builder::new()
                     .uri(server_addr.as_url_str())
                     .map_err(|err| {
                         ConnectError::with_source(crate::ConnectErrorKind::ServerParse, err)
-                    })?
+                    })?;
+                let ws = self
+                    .apply_websocket_headers(builder)
+                    .await?
                     .connect_on(stream)
                     .await
                     .map_err(|err| ConnectError::with_source(crate::ConnectErrorKind::Io, err))?;
@@ -1567,6 +1575,31 @@ impl Connector {
             self.replace_discovered_servers(&info.connect_urls, &current.addr, tls);
         }
     }
+
+    #[cfg(feature = "websockets")]
+    async fn apply_websocket_headers<'a>(
+        &self,
+        mut builder: tokio_websockets::client::Builder<'a>,
+    ) -> Result<tokio_websockets::client::Builder<'a>, ConnectError> {
+        let callback_headers = match self.options.websocket_headers_callback.as_ref() {
+            Some(cb) => Some(cb.call(()).await.map_err(|err| {
+                tracing::error!(error = %err, "websocket headers callback failed");
+                ConnectError::with_source(crate::ConnectErrorKind::Authentication, err)
+            })?),
+            None => None,
+        };
+        if let Some(headers) = callback_headers
+            .as_ref()
+            .or(self.options.websocket_headers.as_ref())
+        {
+            for (name, value) in headers.iter() {
+                builder = builder
+                    .add_header(name.clone(), value.clone())
+                    .map_err(|err| ConnectError::with_source(crate::ConnectErrorKind::Io, err))?;
+            }
+        }
+        Ok(builder)
+    }
 }
 
 #[cfg(test)]
@@ -1612,6 +1645,10 @@ mod tests {
             max_reconnects: None,
             local_address: None,
             reconnect_to_server_callback: None,
+            #[cfg(feature = "websockets")]
+            websocket_headers: None,
+            #[cfg(feature = "websockets")]
+            websocket_headers_callback: None,
         }
     }
 
