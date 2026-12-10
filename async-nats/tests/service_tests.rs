@@ -673,6 +673,80 @@ mod service {
     }
 
     #[tokio::test]
+    async fn drain() {
+        let server = nats_server::run_basic_server();
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+
+        let service = client
+            .service_builder()
+            .start("service", "1.0.0")
+            .await
+            .unwrap();
+
+        let endpoint = service.endpoint("products").await.unwrap();
+
+        for i in 0..10 {
+            client
+                .publish("products", i.to_string().into())
+                .await
+                .unwrap();
+        }
+        // the PING reply comes after the ten requests on the same connection, so the client
+        // holds all of them
+        client.request("$SRV.PING", "".into()).await.unwrap();
+
+        service.drain().await.unwrap();
+        client.flush().await.unwrap();
+
+        // a draining service answers no discovery request
+        let err = client.request("$SRV.PING", "".into()).await.unwrap_err();
+        assert_eq!(err.kind(), async_nats::RequestErrorKind::NoResponders);
+
+        // every routed request stays readable, then the stream ends
+        let payloads: Vec<String> = endpoint
+            .map(|request| from_utf8(&request.message.payload).unwrap().to_string())
+            .collect()
+            .await;
+        let expected: Vec<String> = (0..10).map(|i| i.to_string()).collect();
+        assert_eq!(payloads, expected);
+    }
+
+    #[tokio::test]
+    async fn endpoint_drain_survives_service_stop() {
+        let server = nats_server::run_basic_server();
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+
+        let service = client
+            .service_builder()
+            .start("service", "1.0.0")
+            .await
+            .unwrap();
+
+        let mut endpoint = service.endpoint("products").await.unwrap();
+
+        for i in 0..10 {
+            client
+                .publish("products", i.to_string().into())
+                .await
+                .unwrap();
+        }
+        // the PING reply comes after the ten requests on the same connection, so the client
+        // holds all of them
+        client.request("$SRV.PING", "".into()).await.unwrap();
+
+        endpoint.drain().await.unwrap();
+        service.stop().await.unwrap();
+
+        // the stop does not unsubscribe the draining endpoint
+        let payloads: Vec<String> = endpoint
+            .map(|request| from_utf8(&request.message.payload).unwrap().to_string())
+            .collect()
+            .await;
+        let expected: Vec<String> = (0..10).map(|i| i.to_string()).collect();
+        assert_eq!(payloads, expected);
+    }
+
+    #[tokio::test]
     #[cfg(not(target_os = "windows"))]
     async fn cross_clients_tests() {
         use std::process::Command;

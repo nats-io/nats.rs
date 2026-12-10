@@ -24,14 +24,14 @@ use tracing::{debug, trace};
 
 use crate::{Client, Subscriber};
 
-use super::{error, Endpoints, Request, ShutdownReceiverFuture};
+use super::{error, Endpoints, Request, Shutdown, ShutdownReceiverFuture};
 
 pub struct Endpoint {
     pub(crate) requests: Subscriber,
     pub(crate) stats: Arc<Mutex<Endpoints>>,
     pub(crate) client: Client,
     pub(crate) endpoint: String,
-    pub(crate) shutdown: Option<tokio::sync::broadcast::Receiver<()>>,
+    pub(crate) shutdown: Option<tokio::sync::broadcast::Receiver<Shutdown>>,
     pub(crate) shutdown_future: Option<ShutdownReceiverFuture>,
 }
 
@@ -50,15 +50,14 @@ impl Stream for Endpoint {
 
         if let Some(shutdown) = self.shutdown_future.as_mut() {
             match shutdown.as_mut().poll(cx) {
-                Poll::Ready(_result) => {
-                    debug!("got stop broadcast");
-                    self.requests
-                        .sender
-                        .try_send(crate::Command::Unsubscribe {
-                            sid: self.requests.sid,
-                            max: None,
-                        })
-                        .ok();
+                Poll::Ready(result) => {
+                    debug!("got stop broadcast: {:?}", result);
+                    let sid = self.requests.sid;
+                    let command = match result {
+                        Ok(Shutdown::Drain) => crate::Command::Drain { sid: Some(sid) },
+                        _ => crate::Command::Unsubscribe { sid, max: None },
+                    };
+                    self.requests.sender.try_send(command).ok();
 
                     // Clear future, can't be resumed after completion
                     self.shutdown_future = None;
@@ -104,6 +103,25 @@ impl Endpoint {
             .unsubscribe()
             .await
             .map_err(|_| std::io::Error::other("failed to unsubscribe"))
+    }
+
+    /// Drains the [Endpoint].
+    ///
+    /// The server routes no new requests to this endpoint. The requests it already routed stay
+    /// readable on this stream, which ends after the last of them. A later [Service::stop] or
+    /// [Service::drain] does not change this endpoint.
+    ///
+    /// [Service::stop]: super::Service::stop
+    /// [Service::drain]: super::Service::drain
+    pub async fn drain(&mut self) -> Result<(), std::io::Error> {
+        // The endpoint leaves the service's shutdown signal, so a later `Service::stop` cannot
+        // unsubscribe it in the middle of the drain.
+        self.shutdown = None;
+        self.shutdown_future = None;
+        self.requests
+            .drain()
+            .await
+            .map_err(|_| std::io::Error::other("failed to drain"))
     }
 }
 
@@ -266,6 +284,98 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::atomic::AtomicUsize;
+
+    use futures_util::FutureExt;
+    use tokio::sync::{broadcast, mpsc, watch};
+
+    use crate::{client::Statistics, connection::State, Command, Message};
+
+    const SID: u64 = 7;
+
+    /// Builds an [Endpoint] with no connection behind it. It returns the endpoint, the
+    /// receiver of the commands the endpoint sends to the client, and the sender of its requests.
+    fn endpoint(
+        shutdown: broadcast::Receiver<Shutdown>,
+    ) -> (Endpoint, mpsc::Receiver<Command>, mpsc::Sender<Message>) {
+        let (command_tx, command_rx) = mpsc::channel(8);
+        let (message_tx, message_rx) = mpsc::channel(8);
+        let client = Client::new(
+            watch::channel(None).1,
+            watch::channel(State::Connected).1,
+            command_tx.clone(),
+            8,
+            "_INBOX".to_string(),
+            None,
+            Arc::new(AtomicUsize::new(1024)),
+            Arc::new(Statistics::default()),
+            false,
+        );
+        let endpoint = Endpoint {
+            requests: Subscriber::new(SID, command_tx, message_rx),
+            stats: Arc::new(Mutex::new(Endpoints {
+                endpoints: HashMap::new(),
+            })),
+            client,
+            endpoint: "products".to_string(),
+            shutdown: Some(shutdown),
+            shutdown_future: None,
+        };
+        (endpoint, command_rx, message_tx)
+    }
+
+    /// A `Shutdown::Drain` from the service makes the endpoint drain its subscription.
+    #[tokio::test]
+    async fn service_drain_drains_subscription() {
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let (mut endpoint, mut commands, _requests) = endpoint(shutdown_rx);
+
+        shutdown_tx.send(Shutdown::Drain).unwrap();
+        assert!(endpoint.next().now_or_never().is_none());
+
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Drain { sid: Some(SID) })
+        ));
+    }
+
+    /// A `Shutdown::Stop` from the service makes the endpoint unsubscribe at once.
+    #[tokio::test]
+    async fn service_stop_unsubscribes() {
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let (mut endpoint, mut commands, _requests) = endpoint(shutdown_rx);
+
+        shutdown_tx.send(Shutdown::Stop).unwrap();
+        assert!(endpoint.next().now_or_never().is_none());
+
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Unsubscribe {
+                sid: SID,
+                max: None
+            })
+        ));
+    }
+
+    /// A service stop after `Endpoint::drain` does not unsubscribe the draining endpoint.
+    #[tokio::test]
+    async fn drain_ignores_later_service_stop() {
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let (mut endpoint, mut commands, _requests) = endpoint(shutdown_rx);
+
+        endpoint.drain().await.unwrap();
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Drain { sid: Some(SID) })
+        ));
+
+        // A draining endpoint holds no shutdown receiver, so this send can fail.
+        let _ = shutdown_tx.send(Shutdown::Stop);
+        assert!(endpoint.next().now_or_never().is_none());
+
+        assert!(commands.try_recv().is_err());
+    }
 
     #[test]
     fn error_serde() {
