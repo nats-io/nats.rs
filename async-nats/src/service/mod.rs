@@ -324,7 +324,7 @@ pub struct Service {
     info: Info,
     client: Client,
     handle: JoinHandle<Result<(), Error>>,
-    shutdown_tx: Sender<()>,
+    shutdown_tx: Sender<Shutdown>,
     subjects: Arc<Mutex<Vec<String>>>,
     queue_group: String,
 }
@@ -443,8 +443,40 @@ impl Service {
     pub async fn stop(self) -> Result<(), Error> {
         // Sending fails when no endpoint is listening, which leaves nothing to
         // notify; the verb handler is stopped either way.
-        let _ = self.shutdown_tx.send(());
+        let _ = self.shutdown_tx.send(Shutdown::Stop);
         self.handle.abort();
+        Ok(())
+    }
+
+    /// Drains this instance of the [Service].
+    ///
+    /// The instance stops answering the `PING`, `INFO` and `STATS` requests at once. Each
+    /// endpoint drains its subscription: the server routes no new requests to it, and the
+    /// requests it already routed stay readable on the [Endpoint] stream, which ends after the
+    /// last of them. Unlike [Service::stop], this loses no request already routed to this
+    /// instance.
+    ///
+    /// # Examples
+    /// ```no_run
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), async_nats::Error> {
+    /// use async_nats::service::ServiceExt;
+    /// use futures_util::StreamExt;
+    /// let client = async_nats::connect("demo.nats.io").await?;
+    /// let service = client.service_builder().start("generator", "1.0.0").await?;
+    /// let mut endpoint = service.endpoint("products").await?;
+    ///
+    /// service.drain().await?;
+    /// while let Some(request) = endpoint.next().await {
+    ///     request.respond(Ok("products".into())).await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn drain(self) -> Result<(), Error> {
+        self.handle.abort();
+        // Sending fails when no endpoint is listening, which leaves nothing to drain.
+        let _ = self.shutdown_tx.send(Shutdown::Drain);
         Ok(())
     }
 
@@ -586,7 +618,7 @@ pub struct Group {
     prefix: String,
     stats: Arc<Mutex<Endpoints>>,
     client: Client,
-    shutdown_tx: Sender<()>,
+    shutdown_tx: Sender<Shutdown>,
     subjects: Arc<Mutex<Vec<String>>>,
     queue_group: String,
 }
@@ -725,8 +757,21 @@ fn info_with_endpoints(info: &Info, endpoints_state: &Mutex<Endpoints>) -> Info 
     }
 }
 
+/// The signal a [Service] sends its endpoints when it leaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shutdown {
+    /// Unsubscribes at once. Requests the server routed but the client has not read yet are lost.
+    Stop,
+    /// Drains: the server routes no new requests, and the requests already routed stay readable.
+    Drain,
+}
+
 type ShutdownReceiverFuture = Pin<
-    Box<dyn Future<Output = Result<(), tokio::sync::broadcast::error::RecvError>> + Send + Sync>,
+    Box<
+        dyn Future<Output = Result<Shutdown, tokio::sync::broadcast::error::RecvError>>
+            + Send
+            + Sync,
+    >,
 >;
 
 /// Request returned by [Service] [Stream][futures_util::Stream].
@@ -849,7 +894,7 @@ impl Request {
 pub struct EndpointBuilder {
     client: Client,
     stats: Arc<Mutex<Endpoints>>,
-    shutdown_tx: Sender<()>,
+    shutdown_tx: Sender<Shutdown>,
     name: Option<String>,
     metadata: Option<HashMap<String, String>>,
     subjects: Arc<Mutex<Vec<String>>>,
@@ -861,7 +906,7 @@ impl EndpointBuilder {
     fn new(
         client: Client,
         stats: Arc<Mutex<Endpoints>>,
-        shutdown_tx: Sender<()>,
+        shutdown_tx: Sender<Shutdown>,
         subjects: Arc<Mutex<Vec<String>>>,
         queue_group: String,
     ) -> EndpointBuilder {

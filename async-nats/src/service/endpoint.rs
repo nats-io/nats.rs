@@ -24,14 +24,14 @@ use tracing::{debug, trace};
 
 use crate::{Client, Subscriber};
 
-use super::{error, Endpoints, Request, ShutdownReceiverFuture};
+use super::{error, Endpoints, Request, Shutdown, ShutdownReceiverFuture};
 
 pub struct Endpoint {
     pub(crate) requests: Subscriber,
     pub(crate) stats: Arc<Mutex<Endpoints>>,
     pub(crate) client: Client,
     pub(crate) endpoint: String,
-    pub(crate) shutdown: Option<tokio::sync::broadcast::Receiver<()>>,
+    pub(crate) shutdown: Option<tokio::sync::broadcast::Receiver<Shutdown>>,
     pub(crate) shutdown_future: Option<ShutdownReceiverFuture>,
 }
 
@@ -50,15 +50,38 @@ impl Stream for Endpoint {
 
         if let Some(shutdown) = self.shutdown_future.as_mut() {
             match shutdown.as_mut().poll(cx) {
-                Poll::Ready(_result) => {
-                    debug!("got stop broadcast");
-                    self.requests
-                        .sender
-                        .try_send(crate::Command::Unsubscribe {
-                            sid: self.requests.sid,
-                            max: None,
-                        })
-                        .ok();
+                Poll::Ready(result) => {
+                    debug!("got stop broadcast: {:?}", result);
+                    let sid = self.requests.sid;
+                    let command = match result {
+                        Ok(Shutdown::Drain) => crate::Command::Drain { sid: Some(sid) },
+                        _ => crate::Command::Unsubscribe { sid, max: None },
+                    };
+                    // A dropped command would leave the endpoint subscribed. When the command
+                    // channel is full, the send runs on its own task, as in `Subscriber::drop`:
+                    // a send that waited for this endpoint's next poll could hold the channel's
+                    // next free slot while the caller awaits a response that needs that slot.
+                    match self.requests.sender.try_send(command) {
+                        Ok(()) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(command)) => {
+                            match tokio::runtime::Handle::try_current() {
+                                Ok(handle) => {
+                                    let sender = self.requests.sender.clone();
+                                    handle.spawn(async move {
+                                        if let Err(err) = sender.send(command).await {
+                                            debug!(
+                                                "failed to send endpoint shutdown command: {err}"
+                                            );
+                                        }
+                                    });
+                                }
+                                Err(_) => {
+                                    debug!("no runtime to send endpoint shutdown command");
+                                }
+                            }
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+                    }
 
                     // Clear future, can't be resumed after completion
                     self.shutdown_future = None;
@@ -104,6 +127,27 @@ impl Endpoint {
             .unsubscribe()
             .await
             .map_err(|_| std::io::Error::other("failed to unsubscribe"))
+    }
+
+    /// Drains the [Endpoint].
+    ///
+    /// The server routes no new requests to this endpoint. The requests it already routed stay
+    /// readable on this stream, which ends after the last of them. A later [Service::stop] or
+    /// [Service::drain] does not change this endpoint.
+    ///
+    /// [Service::stop]: super::Service::stop
+    /// [Service::drain]: super::Service::drain
+    pub async fn drain(&mut self) -> Result<(), std::io::Error> {
+        self.requests
+            .drain()
+            .await
+            .map_err(|_| std::io::Error::other("failed to drain"))?;
+        // The endpoint leaves the service's shutdown signal only once the drain command is
+        // enqueued. A later `Service::stop` then cannot unsubscribe it in the middle of the
+        // drain, and a canceled call leaves the endpoint reachable by that signal.
+        self.shutdown = None;
+        self.shutdown_future = None;
+        Ok(())
     }
 }
 
@@ -266,6 +310,227 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::{sync::atomic::AtomicUsize, time::Duration};
+
+    use futures_util::FutureExt;
+    use tokio::sync::{broadcast, mpsc, watch};
+
+    use crate::{client::Statistics, connection::State, Command, Message};
+
+    const SID: u64 = 7;
+
+    /// Builds an [Endpoint] with no connection behind it, over a command channel that holds
+    /// `command_capacity` commands. It returns the endpoint, the receiver of the commands the
+    /// endpoint sends to the client, and the sender of its requests.
+    fn endpoint(
+        shutdown: broadcast::Receiver<Shutdown>,
+        command_capacity: usize,
+    ) -> (Endpoint, mpsc::Receiver<Command>, mpsc::Sender<Message>) {
+        let (command_tx, command_rx) = mpsc::channel(command_capacity);
+        let (endpoint, message_tx) = endpoint_on(shutdown, command_tx, SID);
+        (endpoint, command_rx, message_tx)
+    }
+
+    /// Builds an [Endpoint] with subscription `sid` and no connection behind it, which sends
+    /// its commands to `command_tx`. It returns the endpoint and the sender of its requests.
+    fn endpoint_on(
+        shutdown: broadcast::Receiver<Shutdown>,
+        command_tx: mpsc::Sender<Command>,
+        sid: u64,
+    ) -> (Endpoint, mpsc::Sender<Message>) {
+        let (message_tx, message_rx) = mpsc::channel(8);
+        let client = Client::new(
+            watch::channel(None).1,
+            watch::channel(State::Connected).1,
+            command_tx.clone(),
+            8,
+            "_INBOX".to_string(),
+            None,
+            Arc::new(AtomicUsize::new(1024)),
+            Arc::new(Statistics::default()),
+            false,
+        );
+        let endpoint = Endpoint {
+            requests: Subscriber::new(sid, command_tx, message_rx),
+            stats: Arc::new(Mutex::new(Endpoints {
+                endpoints: HashMap::from([("products".to_string(), Inner::default())]),
+            })),
+            client,
+            endpoint: "products".to_string(),
+            shutdown: Some(shutdown),
+            shutdown_future: None,
+        };
+        (endpoint, message_tx)
+    }
+
+    /// A `Shutdown::Drain` from the service makes the endpoint drain its subscription.
+    #[tokio::test]
+    async fn service_drain_drains_subscription() {
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let (mut endpoint, mut commands, _requests) = endpoint(shutdown_rx, 8);
+
+        shutdown_tx.send(Shutdown::Drain).unwrap();
+        assert!(endpoint.next().now_or_never().is_none());
+
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Drain { sid: Some(SID) })
+        ));
+    }
+
+    /// A `Shutdown::Stop` from the service makes the endpoint unsubscribe at once.
+    #[tokio::test]
+    async fn service_stop_unsubscribes() {
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let (mut endpoint, mut commands, _requests) = endpoint(shutdown_rx, 8);
+
+        shutdown_tx.send(Shutdown::Stop).unwrap();
+        assert!(endpoint.next().now_or_never().is_none());
+
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Unsubscribe {
+                sid: SID,
+                max: None
+            })
+        ));
+    }
+
+    /// A service stop after `Endpoint::drain` does not unsubscribe the draining endpoint.
+    #[tokio::test]
+    async fn drain_ignores_later_service_stop() {
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let (mut endpoint, mut commands, _requests) = endpoint(shutdown_rx, 8);
+
+        endpoint.drain().await.unwrap();
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Drain { sid: Some(SID) })
+        ));
+
+        // A draining endpoint holds no shutdown receiver, so this send can fail.
+        let _ = shutdown_tx.send(Shutdown::Stop);
+        assert!(endpoint.next().now_or_never().is_none());
+
+        assert!(commands.try_recv().is_err());
+    }
+
+    /// A shutdown command waits for room in a full command channel, and is not lost.
+    #[tokio::test]
+    async fn service_drain_waits_for_command_capacity() {
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let (mut endpoint, mut commands, _requests) = endpoint(shutdown_rx, 1);
+        endpoint
+            .requests
+            .sender
+            .try_send(Command::Reconnect)
+            .unwrap();
+
+        shutdown_tx.send(Shutdown::Drain).unwrap();
+        assert!(endpoint.next().now_or_never().is_none());
+        assert!(matches!(commands.try_recv(), Ok(Command::Reconnect)));
+
+        // The send completes without another poll of the endpoint.
+        let command = tokio::time::timeout(Duration::from_secs(5), commands.recv())
+            .await
+            .expect("the shutdown command did not reach the client");
+        assert!(matches!(command, Some(Command::Drain { sid: Some(SID) })));
+    }
+
+    /// Shutdown commands that find the command channel full do not block a response from
+    /// another endpoint on the same client, even when the response is awaited before the
+    /// other endpoint is polled again.
+    #[tokio::test]
+    async fn full_command_channel_does_not_block_responses() {
+        let (shutdown_tx, _) = broadcast::channel(1);
+        let (command_tx, mut command_rx) = mpsc::channel(1);
+        let (mut first, first_requests) =
+            endpoint_on(shutdown_tx.subscribe(), command_tx.clone(), SID);
+        let (mut second, _second_requests) =
+            endpoint_on(shutdown_tx.subscribe(), command_tx.clone(), SID + 1);
+        command_tx.try_send(Command::Reconnect).unwrap();
+        first_requests
+            .try_send(Message {
+                subject: "products".into(),
+                reply: Some("reply".into()),
+                payload: "request".into(),
+                headers: None,
+                status: None,
+                description: None,
+                length: 0,
+            })
+            .unwrap();
+
+        // Both endpoints see the signal while the channel is full. The first may already
+        // yield its request.
+        shutdown_tx.send(Shutdown::Stop).unwrap();
+        let early_request = first.next().now_or_never().flatten();
+        assert!(second.next().now_or_never().is_none());
+
+        // The client reads commands as the connection would.
+        let client = tokio::spawn(async move {
+            let mut commands = Vec::new();
+            while commands.len() < 4 {
+                commands.push(command_rx.recv().await.unwrap());
+            }
+            commands
+        });
+
+        // The request loop answers a request before it polls the second endpoint again.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let request = match early_request {
+                Some(request) => request,
+                None => first.next().await.unwrap(),
+            };
+            request.respond(Ok("response".into())).await.unwrap();
+        })
+        .await
+        .expect("the response waits for the second endpoint's shutdown command");
+
+        let commands = tokio::time::timeout(Duration::from_secs(5), client)
+            .await
+            .expect("a shutdown command did not reach the client")
+            .unwrap();
+        let unsubscribed: Vec<u64> = commands
+            .iter()
+            .filter_map(|command| match command {
+                Command::Unsubscribe { sid, max: None } => Some(*sid),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(unsubscribed.len(), 2);
+        assert!(unsubscribed.contains(&SID) && unsubscribed.contains(&(SID + 1)));
+        assert!(commands
+            .iter()
+            .any(|command| matches!(command, Command::Publish(_))));
+    }
+
+    /// An `Endpoint::drain` canceled before the client accepts its command keeps the shutdown signal.
+    #[tokio::test]
+    async fn canceled_drain_keeps_service_stop() {
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let (mut endpoint, mut commands, _requests) = endpoint(shutdown_rx, 1);
+        endpoint
+            .requests
+            .sender
+            .try_send(Command::Reconnect)
+            .unwrap();
+
+        assert!(endpoint.drain().now_or_never().is_none());
+        assert!(matches!(commands.try_recv(), Ok(Command::Reconnect)));
+
+        shutdown_tx.send(Shutdown::Stop).unwrap();
+        assert!(endpoint.next().now_or_never().is_none());
+
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Unsubscribe {
+                sid: SID,
+                max: None
+            })
+        ));
+    }
 
     #[test]
     fn error_serde() {
