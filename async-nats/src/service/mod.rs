@@ -978,7 +978,6 @@ impl EndpointBuilder {
             endpoint: endpoint_name,
             shutdown: Some(shutdown_rx),
             shutdown_future: None,
-            shutdown_command: None,
         })
     }
 }
