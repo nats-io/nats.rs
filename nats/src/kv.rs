@@ -903,7 +903,7 @@ impl Iterator for Watch {
     }
 }
 
-/// Represents status information about a key value store bucket
+/// Represents status information about a key-value store bucket
 pub struct BucketStatus {
     info: StreamInfo,
     bucket: String,

@@ -27,7 +27,7 @@
 //!
 //! ```no_run
 //! # #[tokio::main]
-//! # async fn mains() -> Result<(), async_nats::Error> {
+//! # async fn main() -> Result<(), async_nats::Error> {
 //! use futures_util::StreamExt;
 //! use futures_util::TryStreamExt;
 //!
@@ -77,7 +77,7 @@
 //!
 //! ```no_run
 //! # #[tokio::main]
-//! # async fn mains() -> Result<(), async_nats::Error> {
+//! # async fn main() -> Result<(), async_nats::Error> {
 //! use futures_util::StreamExt;
 //! use futures_util::TryStreamExt;
 //!

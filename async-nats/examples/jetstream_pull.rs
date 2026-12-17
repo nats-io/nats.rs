@@ -26,7 +26,7 @@ async fn main() -> Result<(), async_nats::Error> {
             ..Default::default()
         })
         .await?
-        // Then, on that `Stream` use method to create Consumer and bind to it too.
+        // Then use that `Stream` to create and bind a Consumer.
         .create_consumer(jetstream::consumer::pull::Config {
             durable_name: Some("consumer".into()),
             ..Default::default()

@@ -499,7 +499,7 @@ impl ConnectOptions {
     /// ------END NATS USER JWT------
     ///
     /// ************************* IMPORTANT *************************
-    /// NKEY Seed printed below can be used sign and prove identity.
+    /// NKEY Seed printed below can be used to sign and prove identity.
     /// NKEYs are sensitive and should be treated as secrets.
     ///
     /// -----BEGIN USER NKEY SEED-----
@@ -533,7 +533,7 @@ impl ConnectOptions {
     /// ------END NATS USER JWT------
     ///
     /// ************************* IMPORTANT *************************
-    /// NKEY Seed printed below can be used sign and prove identity.
+    /// NKEY Seed printed below can be used to sign and prove identity.
     /// NKEYs are sensitive and should be treated as secrets.
     ///
     /// -----BEGIN USER NKEY SEED-----
@@ -634,9 +634,9 @@ impl ConnectOptions {
         self
     }
 
-    /// Changes how tls connection is established. If `tls_first` is set,
-    /// client will try to establish tls before getting info from the server.
-    /// That requires the server to enable `handshake_first` option in the config.
+    /// Changes how the TLS connection is established. If `tls_first` is set,
+    /// the client will try to establish TLS before receiving info from the server.
+    /// That requires the server to enable the `handshake_first` option in its configuration.
     pub fn tls_first(mut self) -> ConnectOptions {
         self.tls_first = true;
         self.tls_required = true;
@@ -909,7 +909,7 @@ impl ConnectOptions {
     /// # async fn main() -> Result<(), async_nats::ConnectError> {
     /// async_nats::ConnectOptions::new()
     ///     .reconnect_delay_callback(|attempts| {
-    ///         println!("no of attempts: {attempts}");
+    ///         println!("Number of reconnect attempts: {attempts}");
     ///         std::time::Duration::from_millis(std::cmp::min((attempts * 100) as u64, 8000))
     ///     })
     ///     .connect("demo.nats.io")
@@ -1096,8 +1096,8 @@ impl ConnectOptions {
         self
     }
 
-    /// By default, client will pick random server to which it will try connect to.
-    /// This option disables that feature, forcing it to always respect the order
+    /// By default, the client randomly selects a server to connect to.
+    /// This option disables that behaviour, forcing the client to preserve the order
     /// in which server addresses were passed.
     pub fn retain_servers_order(mut self) -> ConnectOptions {
         self.retain_servers_order = true;

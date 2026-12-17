@@ -579,7 +579,7 @@ impl Client {
         Ok(())
     }
 
-    /// Sends the request with headers.
+    /// Sends a request to the specified subject and waits for a response.
     ///
     /// # Examples
     /// ```no_run
@@ -1055,7 +1055,7 @@ impl Client {
             .map_err(|err| ServerPoolError::with_source(ServerPoolErrorKind::Send, err))
     }
 
-    /// Returns struct representing statistics of the whole lifecycle of the client.
+    /// Returns a struct representing statistics of the whole lifecycle of the client.
     /// This includes number of bytes sent/received, number of messages sent/received,
     /// and number of times the connection was established.
     /// As this returns [Arc] with [AtomicU64] fields, it can be safely reused and shared
@@ -1306,7 +1306,7 @@ impl Display for RequestErrorKind {
 }
 
 /// Error returned when a core NATS request fails.
-/// To be enumerate over the variants, call [RequestError::kind].
+/// To iterate over the variants, call [RequestError::kind].
 pub type RequestError = Error<RequestErrorKind>;
 
 impl From<PublishError> for RequestError {

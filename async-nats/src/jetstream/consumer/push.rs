@@ -52,7 +52,7 @@ impl Consumer<Config> {
     ///
     /// ```no_run
     /// # #[tokio::main]
-    /// # async fn mains() -> Result<(), async_nats::Error> {
+    /// # async fn main() -> Result<(), async_nats::Error> {
     /// use async_nats::jetstream::consumer::PushConsumer;
     /// use futures_util::StreamExt;
     /// use futures_util::TryStreamExt;

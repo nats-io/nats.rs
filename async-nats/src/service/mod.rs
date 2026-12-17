@@ -123,7 +123,7 @@ pub struct Config {
     /// Really the kind of the service. Shared by all the services that have the same name.
     /// This name can only have A-Z, a-z, 0-9, dash, underscore
     pub name: String,
-    /// a human-readable description about the service
+    /// a human-readable description of the service
     pub description: Option<String>,
     /// A SemVer valid service version.
     pub version: String,

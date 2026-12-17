@@ -502,9 +502,6 @@ impl<I> Stream<I> {
     /// ```no_run
     /// #[tokio::main]
     /// # async fn main() -> Result<(), async_nats::Error> {
-    /// use futures_util::StreamExt;
-    /// use futures_util::TryStreamExt;
-    ///
     /// let client = async_nats::connect("localhost:4222").await?;
     /// let context = async_nats::jetstream::new(client);
     ///
@@ -535,9 +532,6 @@ impl<I> Stream<I> {
     /// ```no_run
     /// #[tokio::main]
     /// # async fn main() -> Result<(), async_nats::Error> {
-    /// use futures_util::StreamExt;
-    /// use futures_util::TryStreamExt;
-    ///
     /// let client = async_nats::connect("localhost:4222").await?;
     /// let context = async_nats::jetstream::new(client);
     /// let stream = context.get_stream_no_info("events").await?;
@@ -570,9 +564,6 @@ impl<I> Stream<I> {
     /// ```no_run
     /// #[tokio::main]
     /// # async fn main() -> Result<(), async_nats::Error> {
-    /// use futures_util::StreamExt;
-    /// use futures_util::TryStreamExt;
-    ///
     /// let client = async_nats::connect("localhost:4222").await?;
     /// let context = async_nats::jetstream::new(client);
     /// let stream = context.get_stream_no_info("events").await?;
@@ -603,9 +594,6 @@ impl<I> Stream<I> {
     /// ```no_run
     /// #[tokio::main]
     /// # async fn main() -> Result<(), async_nats::Error> {
-    /// use futures_util::StreamExt;
-    /// use futures_util::TryStreamExt;
-    ///
     /// let client = async_nats::connect("localhost:4222").await?;
     /// let context = async_nats::jetstream::new(client);
     /// let stream = context.get_stream_no_info("events").await?;
