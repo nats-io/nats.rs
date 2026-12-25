@@ -712,7 +712,20 @@ impl Connector {
             .easy_write_and_flush([ClientOp::Connect(connect_info), ClientOp::Ping].iter())
             .await?;
 
-        match connection.read_op().await? {
+        // Consume the handshake PONG here so it cannot satisfy a later RTT request.
+        let response = loop {
+            match connection.read_op().await? {
+                Some(ServerOp::Ping) => {
+                    connection
+                        .easy_write_and_flush(std::iter::once(&ClientOp::Pong))
+                        .await?;
+                }
+                Some(ServerOp::Ok | ServerOp::Info(_)) => continue,
+                response => break response,
+            }
+        };
+
+        match response {
             Some(ServerOp::Error(err)) => match err {
                 ServerError::AuthorizationViolation => {
                     tracing::error!(error = %err, "authorization violation");
@@ -726,7 +739,11 @@ impl Connector {
                     Err(ConnectError::with_source(crate::ConnectErrorKind::Io, err))
                 }
             },
-            Some(_) => Ok((*info, connection)),
+            Some(ServerOp::Pong) => Ok((*info, connection)),
+            Some(_) => Err(ConnectError::with_source(
+                crate::ConnectErrorKind::Io,
+                "expected PONG during handshake",
+            )),
             None => {
                 tracing::error!("connection closed unexpectedly");
                 Err(ConnectError::with_source(

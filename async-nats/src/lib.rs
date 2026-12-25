@@ -405,6 +405,9 @@ pub(crate) enum Command {
     Flush {
         observer: oneshot::Sender<()>,
     },
+    Rtt {
+        sender: oneshot::Sender<()>,
+    },
     Drain {
         sid: Option<u64>,
     },
@@ -457,6 +460,13 @@ struct Multiplexer {
     senders: HashMap<String, oneshot::Sender<Message>>,
 }
 
+// PONGs have no IDs. Keep every PING in wire order, even if its caller times out.
+enum PendingPing {
+    KeepAlive,
+    Drain,
+    Rtt(oneshot::Sender<()>),
+}
+
 /// A connection handler which facilitates communication from channels to a single shared connection.
 pub(crate) struct ConnectionHandler {
     connection: Connection,
@@ -464,6 +474,7 @@ pub(crate) struct ConnectionHandler {
     subscriptions: HashMap<u64, Subscription>,
     multiplexer: Option<Multiplexer>,
     pending_pings: usize,
+    pong_waiters: VecDeque<PendingPing>,
     info_sender: tokio::sync::watch::Sender<Option<ServerInfo>>,
     ping_interval: Interval,
     should_reconnect: bool,
@@ -488,6 +499,7 @@ impl ConnectionHandler {
             subscriptions: HashMap::new(),
             multiplexer: None,
             pending_pings: 0,
+            pong_waiters: VecDeque::new(),
             info_sender,
             ping_interval,
             should_reconnect: false,
@@ -526,7 +538,7 @@ impl ConnectionHandler {
 
                     Poll::Ready(ExitReason::Disconnected(None))
                 } else {
-                    self.handler.connection.enqueue_write_op(&ClientOp::Ping);
+                    self.handler.send_ping(PendingPing::KeepAlive);
 
                     Poll::Pending
                 }
@@ -705,6 +717,11 @@ impl ConnectionHandler {
         }
     }
 
+    fn send_ping(&mut self, ping: PendingPing) {
+        self.connection.enqueue_write_op(&ClientOp::Ping);
+        self.pong_waiters.push_back(ping);
+    }
+
     fn handle_server_op(&mut self, server_op: ServerOp) {
         self.ping_interval.reset();
 
@@ -715,7 +732,13 @@ impl ConnectionHandler {
             }
             ServerOp::Pong => {
                 debug!("received PONG");
-                self.pending_pings = self.pending_pings.saturating_sub(1);
+                match self.pong_waiters.pop_front() {
+                    Some(PendingPing::KeepAlive) => self.pending_pings -= 1,
+                    Some(PendingPing::Rtt(sender)) => {
+                        let _ = sender.send(());
+                    }
+                    Some(PendingPing::Drain) | None => {}
+                }
             }
             ServerOp::Error(error) => {
                 debug!("received ERROR: {:?}", error);
@@ -843,6 +866,9 @@ impl ConnectionHandler {
             Command::Flush { observer } => {
                 self.flush_observers.push(observer);
             }
+            Command::Rtt { sender } => {
+                self.send_ping(PendingPing::Rtt(sender));
+            }
             Command::Drain { sid } => {
                 let mut drain_sub = |sid: u64| {
                     self.drain_pings.push_back(sid);
@@ -862,7 +888,7 @@ impl ConnectionHandler {
                         drain_sub(sid);
                     }
                 }
-                self.connection.enqueue_write_op(&ClientOp::Ping);
+                self.send_ping(PendingPing::Drain);
             }
             Command::Subscribe {
                 sid,
@@ -980,6 +1006,7 @@ impl ConnectionHandler {
 
     async fn handle_disconnect(&mut self) -> Result<(), ConnectError> {
         self.pending_pings = 0;
+        self.pong_waiters.clear();
         self.connector.events_tx.try_send(Event::Disconnected).ok();
         self.connector.state_tx.send(State::Disconnected).ok();
 

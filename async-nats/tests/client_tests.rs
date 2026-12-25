@@ -1828,6 +1828,74 @@ mod client {
     // This verifies the fix for https://github.com/nats-io/nats.rs/issues/1526.
 
     #[tokio::test]
+    async fn rtt_waits_for_matching_pong() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let connect = tokio::spawn(async_nats::connect(addr.to_string()));
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            write.write_all(b"INFO {}\r\n").await.unwrap();
+            assert!(lines
+                .next_line()
+                .await
+                .unwrap()
+                .unwrap()
+                .starts_with("CONNECT "));
+            assert_eq!(lines.next_line().await.unwrap().unwrap(), "PING");
+
+            // A server PING during the handshake must not complete connect().
+            write.write_all(b"PING\r\n").await.unwrap();
+            assert_eq!(lines.next_line().await.unwrap().unwrap(), "PONG");
+            assert!(!connect.is_finished());
+            write.write_all(b"PONG\r\n").await.unwrap();
+            let client = connect.await.unwrap().unwrap();
+
+            // Leave the first keepalive unanswered while queuing three round trips.
+            assert_eq!(lines.next_line().await.unwrap().unwrap(), "PING");
+            let _sub = client.subscribe("events").await.unwrap();
+            let mut first = Box::pin(client.rtt());
+            let mut cancelled = Box::pin(client.rtt());
+            let mut last = Box::pin(client.rtt());
+            assert!(futures::poll!(&mut first).is_pending());
+            assert!(futures::poll!(&mut cancelled).is_pending());
+            assert!(futures::poll!(&mut last).is_pending());
+            assert!(lines
+                .next_line()
+                .await
+                .unwrap()
+                .unwrap()
+                .starts_with("SUB events "));
+            for _ in 0..3 {
+                assert_eq!(lines.next_line().await.unwrap().unwrap(), "PING");
+            }
+            drop(cancelled);
+
+            // Each server PING lets us observe when the client processed the preceding PONG.
+            write.write_all(b"PONG\r\nPING\r\n").await.unwrap();
+            assert_eq!(lines.next_line().await.unwrap().unwrap(), "PONG");
+            assert!(futures::poll!(&mut first).is_pending());
+            write.write_all(b"PONG\r\n").await.unwrap();
+            first.await.unwrap();
+            write.write_all(b"PONG\r\nPING\r\n").await.unwrap();
+            assert_eq!(lines.next_line().await.unwrap().unwrap(), "PONG");
+            assert!(futures::poll!(&mut last).is_pending());
+            write.write_all(b"PONG\r\n").await.unwrap();
+            last.await.unwrap();
+
+            let mut interrupted = Box::pin(client.rtt());
+            assert!(futures::poll!(&mut interrupted).is_pending());
+            assert_eq!(lines.next_line().await.unwrap().unwrap(), "PING");
+            drop(write);
+            drop(lines);
+            assert!(interrupted.await.is_err());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn handshake_timeout_no_info() {
         // Server accepts TCP but never sends INFO — the client should time out.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
