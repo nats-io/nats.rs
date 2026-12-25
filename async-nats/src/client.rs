@@ -868,6 +868,38 @@ impl Client {
         Ok(())
     }
 
+    /// Sends a PING and measures the time until the server replies with its matching PONG.
+    /// The elapsed time includes queuing the command.
+    /// The reply means the connected server processed earlier commands on this connection.
+    /// It does not imply those commands succeeded.
+    /// Use [tokio::time::timeout] to bound the wait.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), async_nats::Error> {
+    /// let client = async_nats::connect("demo.nats.io").await?;
+    /// let rtt = client.rtt().await?;
+    /// println!("server rtt: {:?}", rtt);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn rtt(&self) -> Result<Duration, RttError> {
+        let (tx, rx) = oneshot::channel();
+        let start = std::time::Instant::now();
+
+        self.sender
+            .send(Command::Rtt { sender: tx })
+            .await
+            .map_err(|e| RttError::with_source(RttErrorKind::SendError, e))?;
+
+        rx.await
+            .map_err(|e| RttError::with_source(RttErrorKind::RecvError, e))?;
+
+        Ok(start.elapsed())
+    }
+
     /// Drains all subscriptions, stops any new messages from being published, and flushes any remaining
     /// messages, then closes the connection. Once completed, any streams associated with the
     /// connection and its [Clients](crate::Client) will be closed, and further [crate::Client] commands will fail.
@@ -1341,6 +1373,25 @@ impl Display for FlushErrorKind {
 }
 
 pub type FlushError = Error<FlushErrorKind>;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum RttErrorKind {
+    /// The client could not queue the PING.
+    SendError,
+    /// The connection closed before the PONG arrived.
+    RecvError,
+}
+
+impl Display for RttErrorKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SendError => write!(f, "failed to send ping request"),
+            Self::RecvError => write!(f, "connection closed before PONG"),
+        }
+    }
+}
+
+pub type RttError = Error<RttErrorKind>;
 
 /// Represents statistics for the instance of the client throughout its lifecycle.
 #[derive(Default, Debug)]
