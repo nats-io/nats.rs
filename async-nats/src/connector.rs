@@ -39,10 +39,6 @@ use crate::SocketAddr;
 use crate::ToServerAddrs;
 use crate::LANG;
 use crate::VERSION;
-#[cfg(feature = "nkeys")]
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-#[cfg(feature = "nkeys")]
-use base64::engine::Engine;
 use rand::rng;
 use rand::seq::SliceRandom;
 use std::borrow::Cow;
@@ -1427,7 +1423,8 @@ impl Connector {
                     match key_pair.sign(nonce.as_bytes()) {
                         Ok(signed) => {
                             connect_info.nkey = Some(key_pair.public_key());
-                            connect_info.signature = Some(URL_SAFE_NO_PAD.encode(signed));
+                            connect_info.signature =
+                                Some(crate::auth::encode_base64_url_nopad(&signed));
                         }
                         Err(_) => {
                             tracing::error!("failed to sign nonce with nkey");
@@ -1442,7 +1439,6 @@ impl Connector {
             }
         }
 
-        #[cfg(feature = "nkeys")]
         if let Some(jwt) = self.options.auth.jwt.as_ref() {
             if let Some(sign_fn) = self.options.auth.signature_callback.as_ref() {
                 match sign_fn.call(info.nonce.clone()).await {
@@ -1469,20 +1465,9 @@ impl Connector {
             connect_info.user = auth.username;
             connect_info.pass = auth.password;
             connect_info.user_jwt = auth.jwt;
-            #[cfg(feature = "nkeys")]
-            {
-                connect_info.signature = auth
-                    .signature
-                    .map(|signature| URL_SAFE_NO_PAD.encode(signature));
-            }
-            #[cfg(not(feature = "nkeys"))]
-            {
-                if auth.signature.is_some() {
-                    tracing::error!("signature authentication requires 'nkeys' feature");
-                    return Err(ConnectError::new(crate::ConnectErrorKind::Authentication));
-                }
-                connect_info.signature = None;
-            }
+            connect_info.signature = auth
+                .signature
+                .map(|signature| crate::auth::encode_base64_url_nopad(&signature));
             connect_info.auth_token = auth.token;
             connect_info.nkey = auth.nkey;
         }
@@ -2675,5 +2660,80 @@ mod tests {
         // The max (4s) was reached and we shouldn't exceed it, regardless of the no of attempts
         let duration = reconnect_delay_callback_default(50);
         assert_eq!(duration.as_millis(), 4000);
+    }
+
+    async fn capture_connect_json(options: crate::ConnectOptions) -> serde_json::Value {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let info = format!(
+                "INFO {{\"server_id\":\"S1\",\"server_name\":\"S1\",\"version\":\"2.10.0\",\"proto\":1,\"host\":\"127.0.0.1\",\"port\":{},\"headers\":true,\"max_payload\":1048576,\"nonce\":\"nonce-test-123\"}}\r\n",
+                addr.port()
+            );
+            writer.write_all(info.as_bytes()).await.unwrap();
+            writer.flush().await.unwrap();
+
+            let mut lines = BufReader::new(reader).lines();
+            let connect_line = lines.next_line().await.unwrap().unwrap();
+            let ping_line = lines.next_line().await.unwrap().unwrap();
+            assert_eq!(ping_line, "PING");
+            writer.write_all(b"PONG\r\n").await.unwrap();
+            writer.flush().await.unwrap();
+
+            let json_str = connect_line.strip_prefix("CONNECT ").unwrap();
+            serde_json::from_str::<serde_json::Value>(json_str).unwrap()
+        });
+
+        let _client = options.connect(format!("nats://{}", addr)).await.unwrap();
+        server.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn auth_callback_encodes_signature_without_nkeys_feature() {
+        let raw_sig = vec![0xfb, 0xff, 0xfe, 0x01, 0x02, 0x03, 0x04];
+        let expected_sig = crate::auth::encode_base64_url_nopad(&raw_sig);
+        let raw_sig_clone = raw_sig.clone();
+
+        let opts = crate::ConnectOptions::with_auth_callback(move |nonce| {
+            let sig = raw_sig_clone.clone();
+            async move {
+                assert_eq!(nonce, b"nonce-test-123");
+                let mut auth = crate::Auth::new();
+                auth.jwt = Some("eyJ.user.jwt".to_string());
+                auth.nkey = Some("UABC123".to_string());
+                auth.signature = Some(sig);
+                Ok(auth)
+            }
+        });
+
+        let connect = capture_connect_json(opts).await;
+        assert_eq!(connect["jwt"], "eyJ.user.jwt");
+        assert_eq!(connect["nkey"], "UABC123");
+        assert_eq!(connect["sig"], expected_sig);
+    }
+
+    #[tokio::test]
+    async fn with_jwt_encodes_signature_without_nkeys_feature() {
+        let raw_sig = vec![0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+        let expected_sig = crate::auth::encode_base64_url_nopad(&raw_sig);
+        let raw_sig_clone = raw_sig.clone();
+
+        let opts = crate::ConnectOptions::with_jwt("eyJ.jwt.only".to_string(), move |nonce| {
+            let sig = raw_sig_clone.clone();
+            async move {
+                assert_eq!(nonce, b"nonce-test-123");
+                Ok(sig)
+            }
+        });
+
+        let connect = capture_connect_json(opts).await;
+        assert_eq!(connect["jwt"], "eyJ.jwt.only");
+        assert_eq!(connect["sig"], expected_sig);
     }
 }
