@@ -91,7 +91,7 @@ ring = ["dep:ring", "tokio-rustls/ring"]
 # Forward `aws_lc_rs` so the websocket handshake SHA-1 stays in the aws-lc FIPS module;
 # tokio-websockets prefers it over `sha1_smol`. Weak, so nothing is built without `websockets`.
 fips = ["aws-lc-rs", "tokio-rustls/fips", "tokio-websockets?/aws_lc_rs"]
-nkeys = ["dep:nkeys", "dep:base64"]
+nkeys = ["dep:nkeys"]
 # Trust the platform's root certificates (rustls-native-certs) when no roots are configured.
 # Without it, TLS needs `add_root_certificates` or `tls_client_config`. Linking it on macOS
 # needs Security.framework, so a macOS SDK when cross-compiling.
