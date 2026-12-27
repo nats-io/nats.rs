@@ -2493,6 +2493,65 @@ mod jetstream {
     }
 
     #[tokio::test]
+    async fn pull_fetch_and_batch_receive_messages_after_idle_heartbeat() {
+        let server = nats_server::run_server("tests/configs/jetstream.conf");
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+        let context = async_nats::jetstream::new(client);
+        let stream = context
+            .create_stream(stream::Config {
+                name: "events".into(),
+                subjects: vec!["events.>".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let consumer: PullConsumer = stream
+            .create_consumer(consumer::pull::Config {
+                durable_name: Some("pull".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        for (subject, use_fetch) in [("events.fetch", true), ("events.batch", false)] {
+            let mut messages = if use_fetch {
+                consumer
+                    .fetch()
+                    .max_messages(1)
+                    .expires(Duration::from_secs(2))
+                    .heartbeat(Duration::from_millis(100))
+                    .messages()
+                    .await
+                    .unwrap()
+            } else {
+                consumer
+                    .batch()
+                    .max_messages(1)
+                    .expires(Duration::from_secs(2))
+                    .heartbeat(Duration::from_millis(100))
+                    .messages()
+                    .await
+                    .unwrap()
+            };
+            let context = context.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                context
+                    .publish(subject, "late message".into())
+                    .await
+                    .unwrap();
+            });
+
+            let message = tokio::time::timeout(Duration::from_secs(1), messages.next())
+                .await
+                .expect("message after idle heartbeat timed out")
+                .expect("batch ended before late message")
+                .unwrap();
+            assert_eq!(message.payload.as_ref(), b"late message");
+        }
+    }
+
+    #[tokio::test]
     async fn pull_batch() {
         let server = nats_server::run_server("tests/configs/jetstream.conf");
         let client = ConnectOptions::new()

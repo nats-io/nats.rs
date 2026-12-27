@@ -393,46 +393,48 @@ impl futures_util::Stream for Batch {
                 Poll::Pending => (),
             }
         }
-        match self.subscriber.receiver.poll_recv(cx) {
-            Poll::Ready(maybe_message) => match maybe_message {
-                Some(message) => match message.status.unwrap_or(StatusCode::OK) {
-                    StatusCode::TIMEOUT => {
-                        debug!("received timeout. Iterator done");
-                        self.terminated = true;
-                        Poll::Ready(None)
-                    }
-                    StatusCode::IDLE_HEARTBEAT => {
-                        debug!("received heartbeat");
-                        Poll::Pending
-                    }
-                    // If this is fetch variant, terminate on no more messages.
-                    // We do not need to check if this is a fetch, not batch,
-                    // as only fetch will send back `NO_MESSAGES` status.
-                    StatusCode::NOT_FOUND => {
-                        debug!("received `NO_MESSAGES`. Iterator done");
-                        self.terminated = true;
-                        Poll::Ready(None)
-                    }
-                    StatusCode::OK => {
-                        debug!("received message");
-                        self.pending_messages -= 1;
-                        Poll::Ready(Some(Ok(jetstream::Message {
-                            context: self.context.clone(),
-                            message,
-                        })))
-                    }
-                    status => {
-                        debug!("received error");
-                        self.terminated = true;
-                        Poll::Ready(Some(Err(Box::new(std::io::Error::other(format!(
-                            "error while processing messages from the stream: {}, {:?}",
-                            status, message.description
-                        ))))))
-                    }
+        loop {
+            return match self.subscriber.receiver.poll_recv(cx) {
+                Poll::Ready(maybe_message) => match maybe_message {
+                    Some(message) => match message.status.unwrap_or(StatusCode::OK) {
+                        StatusCode::TIMEOUT => {
+                            debug!("received timeout. Iterator done");
+                            self.terminated = true;
+                            Poll::Ready(None)
+                        }
+                        StatusCode::IDLE_HEARTBEAT => {
+                            debug!("received heartbeat");
+                            continue;
+                        }
+                        // If this is fetch variant, terminate on no more messages.
+                        // We do not need to check if this is a fetch, not batch,
+                        // as only fetch will send back `NO_MESSAGES` status.
+                        StatusCode::NOT_FOUND => {
+                            debug!("received `NO_MESSAGES`. Iterator done");
+                            self.terminated = true;
+                            Poll::Ready(None)
+                        }
+                        StatusCode::OK => {
+                            debug!("received message");
+                            self.pending_messages -= 1;
+                            Poll::Ready(Some(Ok(jetstream::Message {
+                                context: self.context.clone(),
+                                message,
+                            })))
+                        }
+                        status => {
+                            debug!("received error");
+                            self.terminated = true;
+                            Poll::Ready(Some(Err(Box::new(std::io::Error::other(format!(
+                                "error while processing messages from the stream: {}, {:?}",
+                                status, message.description
+                            ))))))
+                        }
+                    },
+                    None => Poll::Ready(None),
                 },
-                None => Poll::Ready(None),
-            },
-            std::task::Poll::Pending => std::task::Poll::Pending,
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            };
         }
     }
 }
