@@ -145,6 +145,7 @@ mod client {
 
         root_store.add_parsable_certificates(rustls_native_certs::load_native_certs().unwrap());
 
+        #[allow(deprecated)]
         let tls_client = async_nats::rustls::ClientConfig::builder()
             .with_root_certificates(root_store)
             .with_no_client_auth();

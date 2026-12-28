@@ -73,6 +73,7 @@ mod root_certificates {
     }
 
     /// A client config that trusts the test CA and presents the client certificate.
+    #[allow(deprecated)]
     fn client_config() -> async_nats::rustls::ClientConfig {
         let mut roots = async_nats::rustls::RootCertStore::empty();
         roots.add_parsable_certificates(

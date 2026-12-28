@@ -35,6 +35,7 @@ mod info_handling {
     }
 
     /// Presents the test CA's certificate for `localhost`.
+    #[allow(deprecated)]
     fn acceptor() -> tokio_rustls::TlsAcceptor {
         let chain = CertificateDer::pem_file_iter(certs("server-cert.pem"))
             .unwrap()
