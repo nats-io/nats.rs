@@ -141,6 +141,10 @@ pub(crate) async fn config_tls_with(
                     })?;
                 root_store.extend(trust_anchors);
             }
+            // rustls 0.23.49 deprecates `builder()`, which still uses the process-default
+            // `CryptoProvider` or the one its crate features select. Moving to
+            // `builder_with_provider()` means choosing that provider here.
+            #[allow(deprecated)]
             let builder = ClientConfig::builder().with_root_certificates(root_store);
             if let Some(cert) = options.client_cert.clone() {
                 if let Some(key) = options.client_key.clone() {

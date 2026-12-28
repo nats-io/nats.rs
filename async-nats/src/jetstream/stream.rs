@@ -1642,7 +1642,7 @@ impl futures_util::Stream for InfoWithSubjects {
                     Poll::Ready(resp) => match resp {
                         Ok(info) => {
                             let subjects = info.state.subjects.clone();
-                            self.offset += subjects.as_ref().map_or_else(|| 0, |s| s.len());
+                            self.offset += subjects.as_ref().map_or(0, |s| s.len());
                             self.info_request = None;
                             let subjects = subjects.unwrap_or_default();
                             self.subjects = info.state.subjects.unwrap_or_default().into_iter();

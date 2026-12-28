@@ -81,6 +81,7 @@ mod tls_options {
         info
     }
 
+    #[allow(deprecated)]
     fn acceptor() -> tokio_rustls::TlsAcceptor {
         let chain = CertificateDer::pem_file_iter(certs("server-cert.pem"))
             .unwrap()
@@ -95,6 +96,7 @@ mod tls_options {
     }
 
     /// A rustls client config that trusts the test CA.
+    #[allow(deprecated)]
     fn client_config() -> async_nats::rustls::ClientConfig {
         let mut roots = async_nats::rustls::RootCertStore::empty();
         roots.add_parsable_certificates(

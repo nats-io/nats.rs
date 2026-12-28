@@ -39,6 +39,7 @@ mod discovered_servers {
             .join(name)
     }
 
+    #[allow(deprecated)]
     fn acceptor(cert: &str, key: &str) -> tokio_rustls::TlsAcceptor {
         let chain = CertificateDer::pem_file_iter(certs(cert))
             .unwrap()

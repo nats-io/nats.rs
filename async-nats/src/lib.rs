@@ -1079,7 +1079,7 @@ impl ConnectionHandler {
 
                 self.connector.connect_stats.out_bytes.add(
                     (payload.len()
-                        + respond.as_ref().map_or_else(|| 0, |r| r.len())
+                        + respond.as_ref().map_or(0, |r| r.len())
                         + subject.len()
                         + header_len) as u64,
                     Ordering::Relaxed,

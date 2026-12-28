@@ -1674,6 +1674,7 @@ mod tests {
         let plain = servers(&["nats://localhost:4222", "ws://localhost:8080"]);
         assert_eq!(tls_asked_by(&options(), &plain), None);
 
+        #[allow(deprecated)]
         let tls_client_config = rustls::ClientConfig::builder()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
