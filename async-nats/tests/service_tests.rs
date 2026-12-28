@@ -590,6 +590,51 @@ mod service {
     }
 
     #[tokio::test]
+    async fn endpoint_name_validation() {
+        let server = nats_server::run_basic_server();
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+
+        let service = client
+            .service_builder()
+            .start("orders", "1.0.0")
+            .await
+            .unwrap();
+
+        for name in ["my.ep", "bad ep", "orders.*", ">", ""] {
+            let err_kind = service
+                .endpoint_builder()
+                .name(name)
+                .add("explicit.ep")
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("endpoint name {name:?} was accepted"))
+                .downcast::<std::io::Error>()
+                .unwrap()
+                .kind();
+            assert_eq!(std::io::ErrorKind::InvalidInput, err_kind);
+        }
+        assert!(service.info().await.endpoints.is_empty());
+
+        let _valid = service
+            .endpoint_builder()
+            .name("my-ep_1")
+            .add("explicit.ep")
+            .await
+            .unwrap();
+        // Only a name set by the user is validated, not one derived from the subject.
+        let _derived = service.endpoint("orders.*").await.unwrap();
+
+        let names: Vec<String> = service
+            .info()
+            .await
+            .endpoints
+            .into_iter()
+            .map(|endpoint| endpoint.name)
+            .collect();
+        assert_eq!(names, ["my-ep_1", "orders-*"]);
+    }
+
+    #[tokio::test]
     async fn endpoint_added_again() {
         let server = nats_server::run_basic_server();
         let client = async_nats::connect(server.client_url()).await.unwrap();

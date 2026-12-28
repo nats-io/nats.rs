@@ -923,6 +923,8 @@ impl EndpointBuilder {
     }
 
     /// Name of the [Endpoint]. By default, the subject of the endpoint is used.
+    /// The name can only have A-Z, a-z, 0-9, dash, underscore. Adding an endpoint with any other
+    /// name returns an error.
     pub fn name<S: ToString>(mut self, name: S) -> EndpointBuilder {
         self.name = Some(name.to_string());
         self
@@ -942,6 +944,13 @@ impl EndpointBuilder {
 
     /// Finalizes the builder and adds the [Endpoint].
     pub async fn add<S: ToString>(self, subject: S) -> Result<Endpoint, Error> {
+        // A name derived from the subject is not validated, since a subject can hold wildcards.
+        if self.name.as_ref().is_some_and(|name| !NAME.is_match(name)) {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "endpoint name is not a valid string (only A-Z, a-z, 0-9, _, - are allowed)",
+            )));
+        }
         let mut subject = subject.to_string();
         // An empty group name adds no prefix.
         if let Some(prefix) = self.prefix.filter(|prefix| !prefix.is_empty()) {
