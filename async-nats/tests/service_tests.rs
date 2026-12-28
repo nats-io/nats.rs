@@ -635,6 +635,53 @@ mod service {
     }
 
     #[tokio::test]
+    async fn subject_wildcards() {
+        let server = nats_server::run_basic_server();
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+
+        let service = client
+            .service_builder()
+            .start("orders", "1.0.0")
+            .await
+            .unwrap();
+
+        // `>` is only valid as the last token of the whole subject.
+        for (group, subject) in [
+            (service.group(">"), "create"),
+            (service.group("orders.>"), "create"),
+            (service.group("orders.>.eu"), "create"),
+            (service.group("orders").group(">"), "create"),
+            (service.group("orders.>"), ">"),
+            (service.group("orders"), ">.create"),
+            (service.group(""), "orders.>.create"),
+        ] {
+            let err_kind = group
+                .endpoint(subject)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{subject} was accepted with a misplaced > wildcard"))
+                .downcast::<std::io::Error>()
+                .unwrap()
+                .kind();
+            assert_eq!(std::io::ErrorKind::InvalidInput, err_kind);
+        }
+        assert!(service.endpoint(">.create").await.is_err());
+        assert!(service.info().await.endpoints.is_empty());
+
+        let _any = service.group("orders.*").endpoint("create").await.unwrap();
+        let _rest = service.group("returns").endpoint(">").await.unwrap();
+
+        let subjects: Vec<String> = service
+            .info()
+            .await
+            .endpoints
+            .into_iter()
+            .map(|endpoint| endpoint.subject)
+            .collect();
+        assert_eq!(subjects, ["orders.*.create", "returns.>"]);
+    }
+
+    #[tokio::test]
     async fn endpoint_added_again() {
         let server = nats_server::run_basic_server();
         let client = async_nats::connect(server.client_url()).await.unwrap();

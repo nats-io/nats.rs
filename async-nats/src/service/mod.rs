@@ -487,6 +487,7 @@ impl Service {
     }
 
     /// Creates a group for endpoints under common prefix.
+    /// The prefix cannot have a `>` token. Adding an endpoint to such a group returns an error.
     ///
     /// # Examples
     ///
@@ -507,6 +508,7 @@ impl Service {
     }
 
     /// Creates a group for endpoints under common prefix with custom queue group.
+    /// The prefix cannot have a `>` token. Adding an endpoint to such a group returns an error.
     ///
     /// # Examples
     ///
@@ -605,6 +607,7 @@ pub struct Group {
 
 impl Group {
     /// Creates a group for [Endpoints][Endpoint] under common prefix.
+    /// The prefix cannot have a `>` token. Adding an endpoint to such a group returns an error.
     ///
     /// # Examples
     ///
@@ -625,6 +628,7 @@ impl Group {
     }
 
     /// Creates a group for [Endpoints][Endpoint] under common prefix with custom queue group.
+    /// The prefix cannot have a `>` token. Adding an endpoint to such a group returns an error.
     ///
     /// # Examples
     ///
@@ -943,6 +947,8 @@ impl EndpointBuilder {
     }
 
     /// Finalizes the builder and adds the [Endpoint].
+    /// Returns an error if the subject, with the prefix of the group, has a `>` token that is not
+    /// its last one.
     pub async fn add<S: ToString>(self, subject: S) -> Result<Endpoint, Error> {
         // A name derived from the subject is not validated, since a subject can hold wildcards.
         if self.name.as_ref().is_some_and(|name| !NAME.is_match(name)) {
@@ -955,6 +961,13 @@ impl EndpointBuilder {
         // An empty group name adds no prefix.
         if let Some(prefix) = self.prefix.filter(|prefix| !prefix.is_empty()) {
             subject = format!("{prefix}.{subject}");
+        }
+        // The server refuses such a subscription only after `queue_subscribe` returned.
+        if subject.rsplit('.').skip(1).any(|token| token == ">") {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "endpoint subject can only have the > wildcard as its last token",
+            )));
         }
         let handler_name = self.name.clone().unwrap_or_else(|| subject.clone());
         let name = self
