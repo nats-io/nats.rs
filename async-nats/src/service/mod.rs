@@ -719,6 +719,19 @@ fn group_prefix(parent: &str, name: &str) -> String {
     format!("{parent}.{name}")
 }
 
+/// The name of an endpoint on `subject` that was given none. It has to be a valid one, since tools
+/// that validate the responses ignore the whole service otherwise.
+fn derived_endpoint_name(subject: &str) -> String {
+    subject
+        .chars()
+        .map(|c| match c {
+            '.' => '-',
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' => c,
+            _ => '_',
+        })
+        .collect()
+}
+
 async fn verb_subscription(
     client: Client,
     verb: Verb,
@@ -943,7 +956,8 @@ impl EndpointBuilder {
         }
     }
 
-    /// Name of the [Endpoint]. By default, the subject of the endpoint is used.
+    /// Name of the [Endpoint]. By default, the subject of the endpoint is used, with each dot
+    /// replaced by a dash and any other character a name cannot have by an underscore.
     /// The name can only have A-Z, a-z, 0-9, dash, underscore. Adding an endpoint with any other
     /// name returns an error.
     pub fn name<S: ToString>(mut self, name: S) -> EndpointBuilder {
@@ -967,7 +981,6 @@ impl EndpointBuilder {
     /// Returns an error if the subject, with the prefix of the group, has a `>` token that is not
     /// its last one.
     pub async fn add<S: ToString>(self, subject: S) -> Result<Endpoint, Error> {
-        // A name derived from the subject is not validated, since a subject can hold wildcards.
         if self.name.as_ref().is_some_and(|name| !NAME.is_match(name)) {
             return Err(Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -990,7 +1003,7 @@ impl EndpointBuilder {
         let name = self
             .name
             .clone()
-            .unwrap_or_else(|| subject.clone().replace('.', "-"));
+            .unwrap_or_else(|| derived_endpoint_name(&subject));
         let requests = self
             .client
             .queue_subscribe(subject.to_owned(), self.queue_group.to_string())

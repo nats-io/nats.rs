@@ -621,17 +621,38 @@ mod service {
             .add("explicit.ep")
             .await
             .unwrap();
-        // Only a name set by the user is validated, not one derived from the subject.
-        let _derived = service.endpoint("orders.*").await.unwrap();
+        assert_eq!("my-ep_1", service.info().await.endpoints[0].name);
+    }
 
-        let names: Vec<String> = service
-            .info()
+    #[tokio::test]
+    async fn derived_endpoint_names() {
+        let server = nats_server::run_basic_server();
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+
+        let service = client
+            .service_builder()
+            .start("orders", "1.0.0")
             .await
-            .endpoints
-            .into_iter()
-            .map(|endpoint| endpoint.name)
-            .collect();
-        assert_eq!(names, ["my-ep_1", "orders-*"]);
+            .unwrap();
+
+        // Without a name, it is the subject with every character a name cannot have replaced.
+        let mut _endpoints = Vec::new();
+        for (subject, name) in [
+            ("add", "add"),
+            ("orders.create_v1", "orders-create_v1"),
+            ("orders.*.create", "orders-_-create"),
+            ("returns.>", "returns-_"),
+            ("orders/create", "orders_create"),
+            ("zamówienia", "zam_wienia"),
+        ] {
+            _endpoints.push(service.endpoint(subject).await.unwrap());
+            let info = service.info().await;
+            let endpoint = info.endpoints.last().unwrap();
+            assert_eq!(
+                (subject, name),
+                (endpoint.subject.as_str(), endpoint.name.as_str())
+            );
+        }
     }
 
     #[tokio::test]
