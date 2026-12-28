@@ -309,6 +309,31 @@ mod client {
     }
 
     #[tokio::test]
+    async fn deferred_request_outlives_client() {
+        let server = nats_server::run_basic_server();
+        let responder = async_nats::connect(server.client_url()).await.unwrap();
+        let mut service = responder.subscribe("service").await.unwrap();
+        responder.flush().await.unwrap();
+
+        let reply = {
+            let client = async_nats::connect(server.client_url()).await.unwrap();
+            client
+                .send_request_deferred("service", Request::new())
+                .await
+                .unwrap()
+        };
+        let request = tokio::time::timeout(Duration::from_secs(2), service.next())
+            .await
+            .unwrap()
+            .unwrap();
+        responder
+            .publish(request.reply.unwrap(), "ok".into())
+            .await
+            .unwrap();
+        assert_eq!(reply.await.unwrap().payload, Bytes::from("ok"));
+    }
+
+    #[tokio::test]
     async fn deferred_request_timeout_starts_when_queued() {
         let server = nats_server::run_basic_server();
         let client = async_nats::connect(server.client_url()).await.unwrap();

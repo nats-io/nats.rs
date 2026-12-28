@@ -729,9 +729,15 @@ impl Client {
                 .map_err(|err| RequestError::with_source(RequestErrorKind::Other, err))
                 .await?;
 
-            Either::Right(
-                receiver.map_err(|err| RequestError::with_source(RequestErrorKind::Other, err)),
-            )
+            // The multiplexer stops when its command channel closes. Keep it alive
+            // even if the caller drops the last client before polling the reply.
+            let sender = self.sender.clone();
+            Either::Right(async move {
+                let _keep_alive = sender;
+                receiver
+                    .await
+                    .map_err(|err| RequestError::with_source(RequestErrorKind::Other, err))
+            })
         };
 
         let deadline =
