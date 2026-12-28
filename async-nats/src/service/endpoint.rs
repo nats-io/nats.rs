@@ -30,7 +30,8 @@ pub struct Endpoint {
     pub(crate) requests: Subscriber,
     pub(crate) stats: Arc<Mutex<Endpoints>>,
     pub(crate) client: Client,
-    pub(crate) endpoint: String,
+    /// Index of the endpoint in `stats`.
+    pub(crate) endpoint: usize,
     pub(crate) shutdown: Option<tokio::sync::broadcast::Receiver<()>>,
     pub(crate) shutdown_future: Option<ShutdownReceiverFuture>,
 }
@@ -79,7 +80,7 @@ impl Stream for Endpoint {
                         stats: self.stats.clone(),
                         client: self.client.clone(),
                         message,
-                        endpoint: self.endpoint.clone(),
+                        endpoint: self.endpoint,
                     })),
                     None => Poll::Ready(None),
                 }
@@ -116,6 +117,8 @@ pub(crate) struct Inner {
     pub(crate) kind: String,
     /// Endpoint name.
     pub(crate) name: String,
+    /// Name passed to [Config::stats_handler]: the name set by the user, or the subject.
+    pub(crate) handler_name: String,
     /// The subject on which the endpoint is registered
     pub(crate) subject: String,
     /// Endpoint specific metadata

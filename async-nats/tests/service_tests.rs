@@ -452,6 +452,186 @@ mod service {
     }
 
     #[tokio::test]
+    async fn endpoints_on_same_subject() {
+        let server = nats_server::run_basic_server();
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+
+        let service = client
+            .service_builder()
+            .start("orders", "1.0.0")
+            .await
+            .unwrap();
+
+        // Each queue group gets every request.
+        let mut worker = service.endpoint("orders.create").await.unwrap();
+        let mut audit = service
+            .endpoint_builder()
+            .queue_group("audit")
+            .add("orders.create")
+            .await
+            .unwrap();
+        // Endpoints with their own names share the requests of one queue group.
+        let mut _named = Vec::new();
+        for name in ["v1", "v2"] {
+            let endpoint = service.endpoint_builder().name(name);
+            _named.push(endpoint.add("orders.cancel").await.unwrap());
+        }
+
+        client
+            .publish_with_reply("orders.create", client.new_inbox(), "".into())
+            .await
+            .unwrap();
+        for endpoint in [&mut worker, &mut audit] {
+            let request = endpoint.next().await.unwrap();
+            request.respond(Ok("".into())).await.unwrap();
+        }
+
+        let stats = service.stats().await;
+        let counted: Vec<_> = stats
+            .endpoints
+            .iter()
+            .map(|endpoint| {
+                (
+                    endpoint.name.as_str(),
+                    endpoint.queue_group.as_str(),
+                    endpoint.requests,
+                )
+            })
+            .collect();
+        assert_eq!(
+            counted,
+            [
+                ("orders-create", "q", 1),
+                ("orders-create", "audit", 1),
+                ("v1", "q", 0),
+                ("v2", "q", 0)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn endpoints_with_same_name() {
+        let server = nats_server::run_basic_server();
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+
+        let service = client
+            .service_builder()
+            .start("orders", "1.0.0")
+            .await
+            .unwrap();
+        let mut orders = service
+            .endpoint_builder()
+            .name("create")
+            .add("orders.create")
+            .await
+            .unwrap();
+        let mut returns = service
+            .endpoint_builder()
+            .name("create")
+            .add("returns.create")
+            .await
+            .unwrap();
+
+        for _ in 0..2 {
+            client
+                .publish_with_reply("orders.create", client.new_inbox(), "".into())
+                .await
+                .unwrap();
+            let request = orders.next().await.unwrap();
+            request.respond(Ok("".into())).await.unwrap();
+        }
+        client
+            .publish_with_reply("returns.create", client.new_inbox(), "".into())
+            .await
+            .unwrap();
+        let request = returns.next().await.unwrap();
+        request
+            .respond(Err(service::error::Error {
+                code: 500,
+                status: "failed".to_string(),
+            }))
+            .await
+            .unwrap();
+
+        // Endpoints are listed in the order they were added.
+        let info: Info = serde_json::from_slice(
+            &client
+                .request("$SRV.INFO.orders", "".into())
+                .await
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        let listed: Vec<_> = info
+            .endpoints
+            .iter()
+            .map(|endpoint| (endpoint.name.as_str(), endpoint.subject.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [("create", "orders.create"), ("create", "returns.create")]
+        );
+
+        let stats = service.stats().await;
+        let counted: Vec<_> = stats
+            .endpoints
+            .iter()
+            .map(|endpoint| {
+                (
+                    endpoint.subject.as_str(),
+                    endpoint.requests,
+                    endpoint.errors,
+                )
+            })
+            .collect();
+        assert_eq!(counted, [("orders.create", 2, 0), ("returns.create", 1, 1)]);
+        assert!(stats.endpoints[0].last_error.is_none());
+        assert!(stats.endpoints[1].last_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn endpoint_added_again() {
+        let server = nats_server::run_basic_server();
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+
+        let service = client
+            .service_builder()
+            .stats_handler(|endpoint, _| serde_json::json!(endpoint))
+            .start("orders", "1.0.0")
+            .await
+            .unwrap();
+
+        // Adding the same endpoint again continues its stats.
+        for _ in 0..2 {
+            let mut endpoint = service.endpoint("orders.create").await.unwrap();
+            client
+                .publish_with_reply("orders.create", client.new_inbox(), "".into())
+                .await
+                .unwrap();
+            let request = endpoint.next().await.unwrap();
+            request.respond(Ok("".into())).await.unwrap();
+            endpoint.stop().await.unwrap();
+        }
+
+        let stats: Stats = serde_json::from_slice(
+            &client
+                .request("$SRV.STATS.orders", "".into())
+                .await
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        assert_eq!(1, stats.endpoints.len());
+        assert_eq!(2, stats.endpoints[0].requests);
+        // Without a name, the stats handler is given the subject.
+        assert_eq!("orders-create", stats.endpoints[0].name);
+        assert_eq!(
+            Some(serde_json::json!("orders.create")),
+            stats.endpoints[0].data
+        );
+    }
+
+    #[tokio::test]
     async fn respond_error_with_line_breaks() {
         let server = nats_server::run_basic_server();
         let client = async_nats::connect(server.client_url()).await.unwrap();
