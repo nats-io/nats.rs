@@ -628,7 +628,7 @@ impl Group {
         queue_group: Z,
     ) -> Group {
         Group {
-            prefix: format!("{}.{}", self.prefix, prefix.to_string()),
+            prefix: group_prefix(&self.prefix, &prefix.to_string()),
             stats: self.stats.clone(),
             client: self.client.clone(),
             shutdown_tx: self.shutdown_tx.clone(),
@@ -685,6 +685,18 @@ impl Group {
         endpoint.prefix = Some(self.prefix.clone());
         endpoint
     }
+}
+
+/// The prefix of a group named `name` inside a group with `parent` as its prefix. An empty name
+/// adds nothing, and a group inside an empty group has its own name as its prefix.
+fn group_prefix(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        return name.to_string();
+    }
+    if name.is_empty() {
+        return parent.to_string();
+    }
+    format!("{parent}.{name}")
 }
 
 async fn verb_subscription(
@@ -916,7 +928,8 @@ impl EndpointBuilder {
     /// Finalizes the builder and adds the [Endpoint].
     pub async fn add<S: ToString>(self, subject: S) -> Result<Endpoint, Error> {
         let mut subject = subject.to_string();
-        if let Some(prefix) = self.prefix {
+        // An empty group name adds no prefix.
+        if let Some(prefix) = self.prefix.filter(|prefix| !prefix.is_empty()) {
             subject = format!("{prefix}.{subject}");
         }
         let endpoint_name = self.name.clone().unwrap_or_else(|| subject.clone());
@@ -987,6 +1000,14 @@ mod tests {
 
         assert_eq!(new_group.prefix, "test.v1");
         assert_eq!(new_group.queue_group, "custom_queue");
+    }
+
+    #[test]
+    fn test_group_prefix() {
+        assert_eq!(group_prefix("orders", "eu"), "orders.eu");
+        assert_eq!(group_prefix("", "eu"), "eu");
+        assert_eq!(group_prefix("orders", ""), "orders");
+        assert_eq!(group_prefix("", ""), "");
     }
 
     #[tokio::test]

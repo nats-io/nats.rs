@@ -212,6 +212,63 @@ mod service {
     }
 
     #[tokio::test]
+    async fn empty_group() {
+        let server = nats_server::run_basic_server();
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+
+        let service = client
+            .service_builder()
+            .start("serviceA", "1.0.0")
+            .await
+            .unwrap();
+
+        let empty = service.group("");
+        let mut create = empty
+            .endpoint_builder()
+            .name("create")
+            .add("create")
+            .await
+            .unwrap();
+        let _with_subject = empty
+            .endpoint_builder()
+            .name("explicit")
+            .add("orders.create")
+            .await
+            .unwrap();
+        let _nested = empty.group("eu").endpoint("ship").await.unwrap();
+        let _nested_empty = service
+            .group("orders")
+            .group("")
+            .endpoint("cancel")
+            .await
+            .unwrap();
+
+        let mut subjects: Vec<String> = service
+            .info()
+            .await
+            .endpoints
+            .into_iter()
+            .map(|endpoint| endpoint.subject)
+            .collect();
+        subjects.sort();
+        assert_eq!(
+            subjects,
+            ["create", "eu.ship", "orders.cancel", "orders.create"]
+        );
+
+        let reply = client.new_inbox();
+        let mut responses = client.subscribe(reply.to_owned()).await.unwrap();
+        client
+            .publish_with_reply("create", reply, "data".into())
+            .await
+            .unwrap();
+        let request = create.next().await.unwrap();
+        request.respond(Ok("created".into())).await.unwrap();
+        let message = responses.next().await.unwrap();
+        assert_eq!(from_utf8(&message.payload).unwrap(), "created");
+    }
+
+    #[tokio::test]
     async fn requests() {
         let server = nats_server::run_basic_server();
         let client = async_nats::connect(server.client_url()).await.unwrap();
