@@ -23,7 +23,7 @@ use crate::ServerInfo;
 use super::{header::HeaderMap, status::StatusCode, Command, Message, Subscriber};
 use crate::error::Error;
 use bytes::Bytes;
-use futures_util::future::TryFutureExt;
+use futures_util::future::{Either, TryFutureExt};
 use futures_util::{Sink, SinkExt as _, StreamExt};
 use portable_atomic::AtomicU64;
 use std::fmt::Display;
@@ -645,6 +645,40 @@ impl Client {
         subject: S,
         request: Request,
     ) -> Result<Message, RequestError> {
+        self.send_request_deferred(subject, request).await?.await
+    }
+
+    /// Queue a request and return a future for its reply.
+    ///
+    /// Unlike [`Client::send_request`], this lets you queue several requests before
+    /// waiting for replies. The first await reports validation and enqueue errors,
+    /// not a server acknowledgement. The returned future reports reply errors,
+    /// including no responders. The timeout starts when the request is queued.
+    /// A buffered reply takes precedence when the future is polled.
+    ///
+    /// # Examples
+    /// ```no_run
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), async_nats::Error> {
+    /// use async_nats::client::Request;
+    /// let client = async_nats::connect("localhost:4222").await?;
+    /// let mut replies = Vec::new();
+    /// for key in ["first", "second"] {
+    ///     let request = Request::new().payload(key.into());
+    ///     replies.push(client.send_request_deferred("lookup", request).await?);
+    /// }
+    /// for reply in replies {
+    ///     println!("{:?}", reply.await?.payload);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn send_request_deferred<S: ToSubject>(
+        &self,
+        subject: S,
+        request: Request,
+    ) -> Result<impl Future<Output = Result<Message, RequestError>> + Send + 'static, RequestError>
+    {
         let subject = self
             .maybe_validate_publish_subject(subject)
             .map_err(|e| RequestError::with_source(RequestErrorKind::InvalidSubject, e))?;
@@ -661,8 +695,8 @@ impl Client {
             )
         })?;
 
-        if let Some(inbox) = request.inbox {
-            let timeout = request.timeout.unwrap_or(self.request_timeout);
+        let timeout = request.timeout.unwrap_or(self.request_timeout);
+        let response = if let Some(inbox) = request.inbox {
             let mut subscriber = self.subscribe(inbox.clone()).await?;
             let payload: Bytes = request.payload.unwrap_or_default();
             match request.headers {
@@ -672,29 +706,11 @@ impl Client {
                 }
                 None => self.publish_with_reply(subject, inbox, payload).await?,
             }
-            let request = match timeout {
-                Some(timeout) => {
-                    tokio::time::timeout(timeout, subscriber.next())
-                        .map_err(|err| RequestError::with_source(RequestErrorKind::TimedOut, err))
-                        .await?
-                }
-                None => subscriber.next().await,
-            };
-            match request {
-                Some(message) => {
-                    if message.status == Some(StatusCode::NO_RESPONDERS) {
-                        return Err(RequestError::with_source(
-                            RequestErrorKind::NoResponders,
-                            "no responders",
-                        ));
-                    }
-                    Ok(message)
-                }
-                None => Err(RequestError::with_source(
-                    RequestErrorKind::Other,
-                    "broken pipe",
-                )),
-            }
+            Either::Left(async move {
+                subscriber.next().await.ok_or_else(|| {
+                    RequestError::with_source(RequestErrorKind::Other, "broken pipe")
+                })
+            })
         } else {
             let (sender, receiver) = oneshot::channel();
 
@@ -713,29 +729,34 @@ impl Client {
                 .map_err(|err| RequestError::with_source(RequestErrorKind::Other, err))
                 .await?;
 
-            let timeout = request.timeout.unwrap_or(self.request_timeout);
-            let request = match timeout {
-                Some(timeout) => {
-                    tokio::time::timeout(timeout, receiver)
-                        .map_err(|err| RequestError::with_source(RequestErrorKind::TimedOut, err))
-                        .await?
-                }
-                None => receiver.await,
-            };
+            // The multiplexer stops when its command channel closes. Keep it alive
+            // even if the caller drops the last client before polling the reply.
+            let sender = self.sender.clone();
+            Either::Right(async move {
+                let _keep_alive = sender;
+                receiver
+                    .await
+                    .map_err(|err| RequestError::with_source(RequestErrorKind::Other, err))
+            })
+        };
 
-            match request {
-                Ok(message) => {
-                    if message.status == Some(StatusCode::NO_RESPONDERS) {
-                        return Err(RequestError::with_source(
-                            RequestErrorKind::NoResponders,
-                            "no responders",
-                        ));
-                    }
-                    Ok(message)
-                }
-                Err(err) => Err(RequestError::with_source(RequestErrorKind::Other, err)),
+        let deadline =
+            timeout.and_then(|duration| tokio::time::Instant::now().checked_add(duration));
+        Ok(async move {
+            let message = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, response)
+                    .await
+                    .map_err(|err| RequestError::with_source(RequestErrorKind::TimedOut, err))??,
+                None => response.await?,
+            };
+            if message.status == Some(StatusCode::NO_RESPONDERS) {
+                return Err(RequestError::with_source(
+                    RequestErrorKind::NoResponders,
+                    "no responders",
+                ));
             }
-        }
+            Ok(message)
+        })
     }
 
     /// Create a new globally unique inbox which can be used for replies.

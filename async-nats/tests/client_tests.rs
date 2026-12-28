@@ -263,6 +263,95 @@ mod client {
     }
 
     #[tokio::test]
+    async fn request_pipeline() {
+        let server = nats_server::run_basic_server();
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+        let mut service = client.subscribe("batch").await.unwrap();
+
+        // The service waits for both requests before replying in reverse order.
+        for custom in [false, true] {
+            let mut replies = Vec::new();
+            for key in ["first", "second"] {
+                let mut request = Request::new().payload(key.into());
+                if custom {
+                    request = request.inbox(format!("reply.{key}"));
+                }
+                replies.push(
+                    client
+                        .send_request_deferred("batch", request)
+                        .await
+                        .unwrap(),
+                );
+            }
+
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let msg = tokio::time::timeout(Duration::from_secs(2), service.next())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                requests.push(msg);
+            }
+            for msg in requests.into_iter().rev() {
+                let reply = msg.reply.unwrap();
+                if custom {
+                    assert_eq!(
+                        reply.as_str(),
+                        format!("reply.{}", std::str::from_utf8(&msg.payload).unwrap())
+                    );
+                }
+                client.publish(reply, msg.payload).await.unwrap();
+            }
+            for (reply, key) in replies.into_iter().zip(["first", "second"]) {
+                assert_eq!(reply.await.unwrap().payload, Bytes::from(key));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_request_outlives_client() {
+        let server = nats_server::run_basic_server();
+        let responder = async_nats::connect(server.client_url()).await.unwrap();
+        let mut service = responder.subscribe("service").await.unwrap();
+        responder.flush().await.unwrap();
+
+        let reply = {
+            let client = async_nats::connect(server.client_url()).await.unwrap();
+            client
+                .send_request_deferred("service", Request::new())
+                .await
+                .unwrap()
+        };
+        let request = tokio::time::timeout(Duration::from_secs(2), service.next())
+            .await
+            .unwrap()
+            .unwrap();
+        responder
+            .publish(request.reply.unwrap(), "ok".into())
+            .await
+            .unwrap();
+        assert_eq!(reply.await.unwrap().payload, Bytes::from("ok"));
+    }
+
+    #[tokio::test]
+    async fn deferred_request_timeout_starts_when_queued() {
+        let server = nats_server::run_basic_server();
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+        let _service = client.subscribe("silent").await.unwrap();
+        let request = Request::new().timeout(Some(Duration::from_millis(500)));
+        let reply = client
+            .send_request_deferred("silent", request)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        let err = tokio::time::timeout(Duration::from_millis(200), reply)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), RequestErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
     async fn request_timeout() {
         let server = nats_server::run_basic_server();
         let client = async_nats::connect(server.client_url()).await.unwrap();
