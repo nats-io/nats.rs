@@ -1188,12 +1188,17 @@ impl futures_util::Stream for Stream {
             }
         }
 
+        // A deletion can terminate both the current and the prefetched pull.
+        // Drain queued replies before a retry so a second deletion cannot
+        // discard the replacement pull's pending counts.
+        let mut drain_replies = self.consumer_retry.is_some();
         loop {
             trace!("pending messages: {}", self.pending_messages);
             if (self.pending_messages <= self.batch_config.batch / 2
                 || (self.batch_config.max_bytes > 0
                     && self.pending_bytes <= self.batch_config.max_bytes / 2))
                 && !self.pending_request
+                && !drain_replies
             {
                 debug!("pending messages reached threshold to send new fetch request");
                 self.request_tx.send(()).ok();
@@ -1361,6 +1366,10 @@ impl futures_util::Stream for Stream {
                         },
                         None => return Poll::Ready(None),
                     }
+                }
+                Poll::Pending if drain_replies => {
+                    drain_replies = false;
+                    continue;
                 }
                 Poll::Pending => {
                     debug!("subscriber still pending");
