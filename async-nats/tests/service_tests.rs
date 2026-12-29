@@ -14,11 +14,13 @@
 #[cfg(feature = "service")]
 mod service {
     use async_nats::client::PublishErrorKind;
-    use async_nats::service::{self, Info, ServiceExt, Stats};
-    use futures_util::StreamExt;
+    use async_nats::service::{self, endpoint::Endpoint, Info, Request, ServiceExt, Stats};
+    use futures_util::{FutureExt, StreamExt};
     use jsonschema::JSONSchema;
     use std::error::Error;
     use std::fmt::Display;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use std::{collections::HashMap, str::from_utf8};
     use tracing::debug;
 
@@ -1015,6 +1017,112 @@ mod service {
             response,
             serde_json::to_value(service.stats().await).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn stats_handler_data() {
+        let server = nats_server::run_basic_server();
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+
+        let service = client
+            .service_builder()
+            .stats_handler(|endpoint, _| serde_json::json!(endpoint))
+            .start("orders", "1.0.0")
+            .await
+            .unwrap();
+        let _endpoint = service.endpoint("add").await.unwrap();
+
+        // The data does not depend on an earlier STATS request.
+        assert_eq!(
+            Some(serde_json::json!("add")),
+            service.stats().await.endpoints[0].data
+        );
+    }
+
+    #[tokio::test]
+    async fn stats_handler_panic() {
+        let server = nats_server::run_basic_server();
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+
+        let service = client
+            .service_builder()
+            .stats_handler(|endpoint, _| {
+                assert_ne!("broken", endpoint);
+                serde_json::json!(endpoint)
+            })
+            .start("orders", "1.0.0")
+            .await
+            .unwrap();
+        let _broken = service.endpoint("broken").await.unwrap();
+        let mut endpoint = service.endpoint("add").await.unwrap();
+
+        // Only the endpoint the handler panicked for has no data.
+        let response: Stats = serde_json::from_slice(
+            &client
+                .request("$SRV.STATS.orders", "".into())
+                .await
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        for stats in [response, service.stats().await] {
+            assert_eq!(None, stats.endpoints[0].data);
+            assert_eq!(Some(serde_json::json!("add")), stats.endpoints[1].data);
+        }
+
+        // The service still answers discovery and its own requests.
+        client.request("$SRV.PING.orders", "".into()).await.unwrap();
+        client
+            .publish_with_reply("add", client.new_inbox(), "".into())
+            .await
+            .unwrap();
+        let request = endpoint.next().await.unwrap();
+        request.respond(Ok("".into())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stats_handler_uses_endpoint() {
+        let server = nats_server::run_basic_server();
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+
+        // The handler responds to a request, then drops it and its endpoint. A thread does the
+        // work, so that the test fails instead of hanging when a lock is in the way.
+        let held: Arc<Mutex<Option<(Endpoint, Request)>>> = Default::default();
+        let service = client
+            .service_builder()
+            .stats_handler({
+                let held = held.clone();
+                move |_, _| {
+                    let (endpoint, request) = held.lock().unwrap().take().unwrap();
+                    let (sender, receiver) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        request.respond(Ok("".into())).now_or_never();
+                        drop((endpoint, request));
+                        sender.send(()).ok();
+                    });
+                    serde_json::json!(receiver.recv_timeout(Duration::from_secs(5)).is_ok())
+                }
+            })
+            .start("orders", "1.0.0")
+            .await
+            .unwrap();
+        let mut endpoint = service.endpoint("add").await.unwrap();
+        client
+            .publish_with_reply("add", client.new_inbox(), "".into())
+            .await
+            .unwrap();
+        let request = endpoint.next().await.unwrap();
+        *held.lock().unwrap() = Some((endpoint, request));
+
+        let response: Stats = serde_json::from_slice(
+            &client
+                .request("$SRV.STATS.orders", "".into())
+                .await
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        assert_eq!(Some(serde_json::json!(true)), response.endpoints[0].data);
     }
 
     #[tokio::test]

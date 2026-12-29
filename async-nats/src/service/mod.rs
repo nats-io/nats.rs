@@ -16,6 +16,7 @@ pub mod error;
 use std::{
     collections::HashMap,
     fmt::Display,
+    panic::{catch_unwind, AssertUnwindSafe},
     pin::Pin,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -32,7 +33,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 use tokio::{sync::broadcast::Sender, task::JoinHandle};
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use crate::{
     client::PublishErrorKind, Client, Error, HeaderMap, Message, PublishError, Subject, Subscriber,
@@ -182,7 +183,9 @@ impl ServiceBuilder {
         self
     }
 
-    /// Handler for custom service statistics.
+    /// Handler for custom service statistics. It runs for each endpoint on every `STATS` request
+    /// and [Service::stats] call. If it panics, that endpoint gets no custom data.
+    /// It must not call [Service::stats] itself, which waits until the handler is free.
     pub fn stats_handler<F>(mut self, handler: F) -> Self
     where
         F: FnMut(String, endpoint::Stats) -> serde_json::Value + Send + Sync + 'static,
@@ -342,6 +345,7 @@ impl ServiceExt for Client {
 #[derive(Debug)]
 pub struct Service {
     endpoints_state: Arc<Mutex<Endpoints>>,
+    stats_handler: Arc<Mutex<Option<StatsHandler>>>,
     info: Info,
     started: DateTime,
     client: Client,
@@ -370,6 +374,7 @@ impl Service {
         let endpoints_state = Arc::new(Mutex::new(Endpoints {
             endpoints: Vec::new(),
         }));
+        let stats_handler = Arc::new(Mutex::new(config.stats_handler));
 
         let queue_group = config
             .queue_group
@@ -399,9 +404,9 @@ impl Service {
 
         // Start a task for handling verbs subscriptions.
         let handle = tokio::task::spawn({
-            let mut stats_callback = config.stats_handler;
             let info = info.clone();
             let endpoints_state = endpoints_state.clone();
+            let stats_handler = stats_handler.clone();
             let client = client.clone();
             async move {
                 loop {
@@ -424,14 +429,7 @@ impl Service {
                         },
                         Some(stats_request) = stats.next() => {
                             let Some(reply) = stats_request.reply else { continue };
-                            if let Some(stats_callback) = stats_callback.as_mut() {
-                                let mut endpoint_stats_locked = endpoints_state.lock().unwrap();
-                                for value in &mut endpoint_stats_locked.endpoints {
-                                    let data = stats_callback.0(value.handler_name.clone(), value.clone().into());
-                                    value.data = Some(data);
-                                }
-                            }
-                            let stats = stats_with_endpoints(&info, started, &endpoints_state);
+                            let stats = stats_with_endpoints(&info, started, &endpoints_state, &stats_handler);
                             respond_to_verb(&client, Verb::Stats, reply, &stats).await?;
                         },
                         else => break,
@@ -442,6 +440,7 @@ impl Service {
         });
         Ok(Service {
             endpoints_state,
+            stats_handler,
             info,
             started,
             client,
@@ -475,8 +474,14 @@ impl Service {
     }
 
     /// Returns [Stats] for this service instance, as a `STATS` request would.
+    /// Like one, it calls the stats handler for each endpoint.
     pub async fn stats(&self) -> Stats {
-        stats_with_endpoints(&self.info, self.started, &self.endpoints_state)
+        stats_with_endpoints(
+            &self.info,
+            self.started,
+            &self.endpoints_state,
+            &self.stats_handler,
+        )
     }
 
     /// Returns [Info] for this service instance.
@@ -787,14 +792,23 @@ fn stats_with_endpoints(
     info: &Info,
     started: DateTime,
     endpoints_state: &Mutex<Endpoints>,
+    stats_handler: &Mutex<Option<StatsHandler>>,
 ) -> Stats {
-    let endpoints = endpoints_state
-        .lock()
-        .unwrap()
-        .endpoints
-        .iter()
-        .cloned()
-        .map(Into::into)
+    // The handler can take long or use an endpoint, so it runs without the lock on their state.
+    let endpoints = endpoints_state.lock().unwrap().endpoints.clone();
+    let mut stats_handler = stats_handler.lock().unwrap();
+    let endpoints = endpoints
+        .into_iter()
+        .map(|endpoint| {
+            let name = endpoint.handler_name.clone();
+            let mut stats = endpoint::Stats::from(endpoint);
+            if let Some(StatsHandler(handler)) = stats_handler.as_mut() {
+                stats.data = catch_unwind(AssertUnwindSafe(|| handler(name, stats.clone())))
+                    .inspect_err(|_| error!("stats handler panicked for {}", stats.subject))
+                    .ok();
+            }
+            stats
+        })
         .collect();
     Stats {
         kind: "io.nats.micro.v1.stats_response".to_string(),

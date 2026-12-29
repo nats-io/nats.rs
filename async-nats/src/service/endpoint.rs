@@ -137,8 +137,6 @@ pub(crate) struct Inner {
     pub(crate) average_processing_time: std::time::Duration,
     /// Last error that occurred.
     pub(crate) last_error: Option<error::Error>,
-    /// Custom data added by [Config::stats_handler]
-    pub(crate) data: Option<serde_json::Value>,
     /// Queue group to which this endpoint is assigned to.
     pub(crate) queue_group: String,
 }
@@ -153,7 +151,7 @@ impl From<Inner> for Stats {
             processing_time: inner.processing_time,
             average_processing_time: inner.average_processing_time,
             last_error: inner.last_error,
-            data: inner.data,
+            data: None,
             queue_group: inner.queue_group,
         }
     }
