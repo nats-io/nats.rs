@@ -24,7 +24,7 @@ use tracing::{debug, trace};
 
 use crate::{Client, Subscriber};
 
-use super::{error, Endpoints, Request, ShutdownReceiverFuture};
+use super::{error, Counter, Endpoints, Request, ShutdownReceiverFuture};
 
 /// Stream of the [Requests][Request] to an endpoint of a [Service][super::Service].
 ///
@@ -79,11 +79,15 @@ impl Stream for Endpoint {
                 debug!("got next message");
                 match message {
                     Some(message) => Poll::Ready(Some(Request {
-                        issued: Instant::now(),
-                        stats: self.stats.clone(),
                         client: self.client.clone(),
                         message,
-                        endpoint: self.requests.sid,
+                        counter: Counter {
+                            issued: Instant::now(),
+                            endpoint: self.requests.sid,
+                            stats: self.stats.clone(),
+                            counted: false.into(),
+                            failed: false.into(),
+                        },
                     })),
                     None => Poll::Ready(None),
                 }
@@ -193,7 +197,8 @@ pub struct Stats {
     /// Number of errors occurred.
     #[serde(rename = "num_errors")]
     pub errors: usize,
-    /// Total processing time for all requests.
+    /// Total processing time for all requests: the time from when a request is read from the
+    /// endpoint to its first response, or until it is dropped without one.
     #[serde(default, with = "serde_nanos")]
     pub processing_time: std::time::Duration,
     /// Average processing time for request.

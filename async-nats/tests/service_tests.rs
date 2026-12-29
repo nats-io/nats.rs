@@ -454,6 +454,95 @@ mod service {
     }
 
     #[tokio::test]
+    async fn requests_counted_once() {
+        let server = nats_server::run_basic_server();
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+
+        let mut service = client
+            .service_builder()
+            .start("orders", "1.0.0")
+            .await
+            .unwrap();
+        let mut endpoint = service.endpoint("add").await.unwrap();
+
+        let ok = || Ok("".into());
+        let failed = || {
+            Err(service::error::Error {
+                code: 500,
+                status: "failed".to_string(),
+            })
+        };
+        let mut counted = Vec::new();
+        for responses in [
+            vec![],
+            vec![ok(), ok(), ok()],
+            vec![failed(), failed()],
+            vec![ok(), failed()],
+        ] {
+            client
+                .publish_with_reply("add", client.new_inbox(), "".into())
+                .await
+                .unwrap();
+            {
+                let request = endpoint.next().await.unwrap();
+                for response in responses {
+                    request.respond(response).await.unwrap();
+                }
+                // Moving the message out does not keep the request from being counted.
+                let _message = request.message;
+            }
+            let stats = &service.stats().await.endpoints[0];
+            counted.push((stats.requests, stats.errors));
+            service.reset().await;
+        }
+        assert_eq!(counted, [(1, 0), (1, 0), (1, 1), (1, 1)]);
+
+        // A panic drops the request.
+        client
+            .publish_with_reply("add", client.new_inbox(), "".into())
+            .await
+            .unwrap();
+        let request = endpoint.next().await.unwrap();
+        tokio::spawn(async move {
+            let _request = request;
+            panic!("expected");
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(1, service.stats().await.endpoints[0].requests);
+    }
+
+    #[tokio::test]
+    async fn request_counted_at_first_response() {
+        let server = nats_server::run_basic_server();
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+
+        let service = client
+            .service_builder()
+            .start("orders", "1.0.0")
+            .await
+            .unwrap();
+        let mut endpoint = service.endpoint("add").await.unwrap();
+
+        client
+            .publish_with_reply("add", client.new_inbox(), "".into())
+            .await
+            .unwrap();
+        let request = endpoint.next().await.unwrap();
+        request.respond(Ok("".into())).await.unwrap();
+        let first = service.stats().await;
+        assert_eq!(1, first.endpoints[0].requests);
+
+        // Neither another response nor the drop adds to the processing time.
+        request.respond(Ok("".into())).await.unwrap();
+        drop(request);
+        assert_eq!(
+            serde_json::to_value(first).unwrap(),
+            serde_json::to_value(service.stats().await).unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn endpoints_on_same_subject() {
         let server = nats_server::run_basic_server();
         let client = async_nats::connect(server.client_url()).await.unwrap();

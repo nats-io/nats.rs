@@ -18,7 +18,10 @@ use std::{
     fmt::Display,
     panic::{catch_unwind, AssertUnwindSafe},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -809,14 +812,58 @@ type ShutdownReceiverFuture = Pin<
 >;
 
 /// Request returned by [Service] [Stream][futures_util::Stream].
+///
+/// It is counted once in the [stats][endpoint::Stats] of its endpoint: at the first response, or
+/// when it is dropped without one. Its error responses count as one error, when the first is sent.
 #[derive(Debug)]
 pub struct Request {
-    issued: Instant,
     client: Client,
     pub message: Message,
+    counter: Counter,
+}
+
+/// Counts a [Request], at the latest when it is dropped. If [Request] implemented [Drop] itself,
+/// its message could not be moved out.
+#[derive(Debug)]
+struct Counter {
+    issued: Instant,
     /// Key of the endpoint in `stats`.
     endpoint: u64,
     stats: Arc<Mutex<Endpoints>>,
+    // Both are only used while `stats` is locked.
+    counted: AtomicBool,
+    failed: AtomicBool,
+}
+
+impl Counter {
+    fn count(&self, error: Option<error::Error>) {
+        let elapsed = self.issued.elapsed();
+        let mut stats = self.stats.lock().unwrap();
+        // The endpoint may be dropped by now, with its stats.
+        let Some(stats) = stats.endpoints.get_mut(&self.endpoint) else {
+            return;
+        };
+        if error.is_some() {
+            stats.last_error = error;
+            if !self.failed.swap(true, Ordering::Relaxed) {
+                stats.errors += 1;
+            }
+        }
+        if !self.counted.swap(true, Ordering::Relaxed) {
+            stats.requests += 1;
+            stats.processing_time += elapsed;
+            stats.average_processing_time = {
+                let avg_nanos = (stats.processing_time.as_nanos() / stats.requests as u128) as u64;
+                Duration::from_nanos(avg_nanos)
+            };
+        }
+    }
+}
+
+impl Drop for Counter {
+    fn drop(&mut self) {
+        self.count(None);
+    }
 }
 
 impl Request {
@@ -884,6 +931,7 @@ impl Request {
             }
             Some(subject) => subject,
         };
+        let error = response.as_ref().err().cloned();
         let result = match response {
             Ok(payload) => {
                 if headers.is_empty() {
@@ -895,10 +943,6 @@ impl Request {
                 }
             }
             Err(err) => {
-                if let Some(stats) = self.stats.lock().unwrap().endpoints.get_mut(&self.endpoint) {
-                    stats.last_error = Some(err.clone());
-                    stats.errors += 1;
-                }
                 headers.insert(NATS_SERVICE_ERROR, err.status.as_str());
                 headers.insert(NATS_SERVICE_ERROR_CODE, err.code.to_string().as_str());
                 self.client
@@ -906,18 +950,7 @@ impl Request {
                     .await
             }
         };
-        let elapsed = self.issued.elapsed();
-        let mut stats = self.stats.lock().unwrap();
-        // The endpoint may be dropped by now, with its stats.
-        let Some(stats) = stats.endpoints.get_mut(&self.endpoint) else {
-            return result;
-        };
-        stats.requests += 1;
-        stats.processing_time += elapsed;
-        stats.average_processing_time = {
-            let avg_nanos = (stats.processing_time.as_nanos() / stats.requests as u128) as u64;
-            Duration::from_nanos(avg_nanos)
-        };
+        self.counter.count(error);
         result
     }
 }
