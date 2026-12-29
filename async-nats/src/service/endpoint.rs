@@ -26,12 +26,15 @@ use crate::{Client, Subscriber};
 
 use super::{error, Endpoints, Request, ShutdownReceiverFuture};
 
+/// Stream of the [Requests][Request] to an endpoint of a [Service][super::Service].
+///
+/// The service lists the endpoint in its [Info][super::Info] and [Stats][super::Stats] until the
+/// endpoint is dropped, even if it is stopped before. To keep its final stats, read them first.
+#[must_use = "an endpoint is removed from its service when it is dropped"]
 pub struct Endpoint {
     pub(crate) requests: Subscriber,
     pub(crate) stats: Arc<Mutex<Endpoints>>,
     pub(crate) client: Client,
-    /// Index of the endpoint in `stats`.
-    pub(crate) endpoint: usize,
     pub(crate) shutdown: Option<tokio::sync::broadcast::Receiver<()>>,
     pub(crate) shutdown_future: Option<ShutdownReceiverFuture>,
 }
@@ -80,7 +83,7 @@ impl Stream for Endpoint {
                         stats: self.stats.clone(),
                         client: self.client.clone(),
                         message,
-                        endpoint: self.endpoint,
+                        endpoint: self.requests.sid,
                     })),
                     None => Poll::Ready(None),
                 }
@@ -105,6 +108,16 @@ impl Endpoint {
             .unsubscribe()
             .await
             .map_err(|_| std::io::Error::other("failed to unsubscribe"))
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        self.stats
+            .lock()
+            .unwrap()
+            .endpoints
+            .remove(&self.requests.sid);
     }
 }
 
