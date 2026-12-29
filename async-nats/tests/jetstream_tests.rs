@@ -2753,6 +2753,163 @@ mod jetstream {
     }
 
     #[tokio::test]
+    async fn pull_stream_drains_prefetched_deletion_before_retry() {
+        let server = nats_server::run_server("tests/configs/jetstream.conf");
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+        let context = async_nats::jetstream::new(client.clone());
+        let stream = context
+            .create_stream(stream::Config {
+                name: "events".into(),
+                storage: StorageType::Memory,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let config = pull::Config {
+            durable_name: Some("worker".into()),
+            deliver_policy: DeliverPolicy::New,
+            max_waiting: 2,
+            ..Default::default()
+        };
+        let consumer = stream.create_consumer(config.clone()).await.unwrap();
+        let mut messages = consumer
+            .stream()
+            .max_messages_per_batch(2)
+            .messages()
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            context
+                .publish("events", "first".into())
+                .await
+                .unwrap()
+                .await
+                .unwrap();
+            messages.next().await.unwrap().unwrap().ack().await.unwrap();
+
+            // Poll again at half a batch to prefetch a second pull.
+            tokio::select! {
+                result = messages.next() => panic!("unexpected delivery: {result:?}"),
+                _ = async {
+                    while stream.consumer_info("worker").await.unwrap().num_waiting != 2 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                } => {}
+            }
+            stream.delete_consumer("worker").await.unwrap();
+            stream.create_consumer(config).await.unwrap();
+            let mut requests = client
+                .subscribe("$JS.API.CONSUMER.MSG.NEXT.events.worker")
+                .await
+                .unwrap();
+            client.flush().await.unwrap();
+            for _ in 0..2 {
+                assert_eq!(
+                    messages.next().await.unwrap().unwrap_err().kind(),
+                    pull::MessagesErrorKind::ConsumerDeleted
+                );
+            }
+
+            // A retry sent between the two replies would lose its pending count.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), requests.next())
+                    .await
+                    .is_err()
+            );
+            context
+                .publish("events", "next".into())
+                .await
+                .unwrap()
+                .await
+                .unwrap();
+            let next = messages.next().await.unwrap().unwrap();
+            assert_eq!(next.payload.as_ref(), b"next");
+            next.ack().await.unwrap();
+            requests.next().await.unwrap();
+        })
+        .await
+        .expect("replacement pull did not recover");
+    }
+
+    #[tokio::test]
+    async fn pull_stream_survives_consumer_replacement() {
+        let server = nats_server::run_server("tests/configs/jetstream.conf");
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+        let context = async_nats::jetstream::new(client);
+        let stream = context
+            .create_stream(stream::Config {
+                name: "events".into(),
+                storage: StorageType::Memory,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let config = pull::Config {
+            durable_name: Some("worker".into()),
+            deliver_policy: DeliverPolicy::New,
+            ..Default::default()
+        };
+        let consumer = stream.create_consumer(config.clone()).await.unwrap();
+        let mut messages = consumer.messages().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            // Receiving one message leaves the rest of the batch pending on the server.
+            context
+                .publish("events", "first".into())
+                .await
+                .unwrap()
+                .await
+                .unwrap();
+            let first = messages.next().await.unwrap().unwrap();
+            first.ack().await.unwrap();
+            stream.delete_consumer("worker").await.unwrap();
+            assert_eq!(
+                messages.next().await.unwrap().unwrap_err().kind(),
+                pull::MessagesErrorKind::ConsumerDeleted
+            );
+
+            // A retry can arrive before the replacement exists.
+            assert_eq!(
+                messages.next().await.unwrap().unwrap_err().kind(),
+                pull::MessagesErrorKind::NoResponders
+            );
+
+            stream
+                .create_consumer(push::Config {
+                    durable_name: Some("worker".into()),
+                    deliver_subject: "deliver".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let start = Instant::now();
+            for _ in 0..2 {
+                assert_eq!(
+                    messages.next().await.unwrap().unwrap_err().kind(),
+                    pull::MessagesErrorKind::PushBasedConsumer
+                );
+            }
+            // A persistent mismatch must not cause an immediate re-pull loop.
+            assert!(start.elapsed() >= Duration::from_millis(400));
+
+            stream.delete_consumer("worker").await.unwrap();
+            stream.create_consumer(config).await.unwrap();
+            context
+                .publish("events", "second".into())
+                .await
+                .unwrap()
+                .await
+                .unwrap();
+            let second = messages.next().await.unwrap().unwrap();
+            assert_eq!(second.payload.as_ref(), b"second");
+            second.ack().await.unwrap();
+        })
+        .await
+        .expect("original pull stream did not recover");
+    }
+
+    #[tokio::test]
     async fn pull_consumer_deleted() {
         let server = nats_server::run_server("tests/configs/jetstream.conf");
         let client = ConnectOptions::new()
