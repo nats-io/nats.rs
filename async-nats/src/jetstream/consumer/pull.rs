@@ -93,6 +93,10 @@ impl Consumer<Config> {
     /// idle heartbeat. The batch and expiry are capped by the consumer's `max_batch` and
     /// `max_expires` when those are lower, and the heartbeat follows a capped expiry down to
     /// half of it. Use [Consumer::stream] to pick other values.
+    ///
+    /// If the consumer is deleted or replaced by a push consumer, the stream yields
+    /// an error. Keep polling to resume when a pull consumer of the same name is
+    /// available, or drop the stream to stop retrying.
     pub async fn messages(&self) -> Result<Stream, StreamError> {
         self.stream()
             .heartbeat(DEFAULT_IDLE_HEARTBEAT)
@@ -909,6 +913,9 @@ pub struct Stream {
     pending_request: bool,
     task_handle: JoinHandle<()>,
     terminated: bool,
+    // Keep the elapsed timer until the consumer responds: a 503 during recovery
+    // means the named consumer has not been recreated yet.
+    consumer_retry: Option<Pin<Box<Sleep>>>,
     heartbeat_timeout: Option<Pin<Box<tokio::time::Sleep>>>,
     started: Option<tokio::sync::oneshot::Sender<()>>,
     /// Set only for [PriorityPolicy::PinnedClient] consumers, so a `Nats-Pin-Id` header stored
@@ -929,6 +936,18 @@ impl Stream {
     fn terminate(&mut self) {
         self.terminated = true;
         self.task_handle.abort();
+    }
+
+    // Pending counts and pins belong to the old consumer. Pace new pulls so that
+    // a persistent push consumer cannot cause a tight request/error loop.
+    fn retry_consumer(&mut self) {
+        self.pending_messages = 0;
+        self.pending_bytes = 0;
+        self.consumer_retry = Some(Box::pin(tokio::time::sleep(Duration::from_millis(500))));
+        #[cfg(feature = "server_2_11")]
+        if let Some(pin_id) = &self.pin_id {
+            pin_id.send_replace(None);
+        }
     }
 
     async fn stream(
@@ -1044,6 +1063,7 @@ impl Stream {
             context: consumer.context.clone(),
             pending_request: false,
             terminated: false,
+            consumer_retry: None,
             heartbeat_timeout: None,
             started: Some(started_tx),
             #[cfg(feature = "server_2_11")]
@@ -1162,6 +1182,12 @@ impl futures_util::Stream for Stream {
             return Poll::Ready(None);
         }
 
+        if let Some(retry) = &mut self.consumer_retry {
+            if !retry.is_elapsed() {
+                std::task::ready!(retry.poll_unpin(cx));
+            }
+        }
+
         loop {
             trace!("pending messages: {}", self.pending_messages);
             if (self.pending_messages <= self.batch_config.batch / 2
@@ -1220,17 +1246,15 @@ impl futures_util::Stream for Stream {
                                 {
                                     pin_id.send_replace(None);
                                 }
-                                // If consumer has been deleted, error and shutdown the iterator.
                                 if message.description.as_deref() == Some("Consumer Deleted") {
-                                    self.terminate();
+                                    self.retry_consumer();
                                     return Poll::Ready(Some(Err(MessagesError::new(
                                         MessagesErrorKind::ConsumerDeleted,
                                     ))));
                                 }
-                                // If consumer is not pull based, error and shutdown the iterator.
                                 if message.description.as_deref() == Some("Consumer is push based")
                                 {
-                                    self.terminate();
+                                    self.retry_consumer();
                                     return Poll::Ready(Some(Err(MessagesError::new(
                                         MessagesErrorKind::PushBasedConsumer,
                                     ))));
@@ -1249,6 +1273,7 @@ impl futures_util::Stream for Stream {
                                     ))));
                                 }
 
+                                self.consumer_retry = None;
                                 // Do accounting for messages left after terminated/completed pull request.
                                 let pending_messages = message
                                     .headers
@@ -1282,11 +1307,13 @@ impl futures_util::Stream for Stream {
                             // Idle Hearbeat means we have no messages, but consumer is fine.
                             StatusCode::IDLE_HEARTBEAT => {
                                 debug!("received idle heartbeat");
+                                self.consumer_retry = None;
                                 continue;
                             }
                             // We got an message from a stream.
                             StatusCode::OK => {
                                 trace!("message received");
+                                self.consumer_retry = None;
                                 // A published `Nats-Pin-Id` can precede the server's.
                                 #[cfg(feature = "server_2_11")]
                                 if let (Some(pin_id), Some(id)) = (
@@ -1313,6 +1340,10 @@ impl futures_util::Stream for Stream {
                             }
                             StatusCode::NO_RESPONDERS => {
                                 debug!("received no responders");
+                                // The consumer may still be absent between deletion and recreation.
+                                if self.consumer_retry.is_some() {
+                                    self.retry_consumer();
+                                }
                                 return Poll::Ready(Some(Err(MessagesError::new(
                                     MessagesErrorKind::NoResponders,
                                 ))));
