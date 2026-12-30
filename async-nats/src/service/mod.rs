@@ -1010,7 +1010,8 @@ impl EndpointBuilder {
 
     /// Finalizes the builder and adds the [Endpoint].
     /// Returns an error if the subject, with the prefix of the group, has a `>` token that is not
-    /// its last one.
+    /// its last one, or if its first token is `$SRV`, which is reserved for discovery requests.
+    /// A subject such as `>`, which matches those requests, is accepted and gets them too.
     pub async fn add<S: ToString>(self, subject: S) -> Result<Endpoint, Error> {
         if self.name.as_ref().is_some_and(|name| !NAME.is_match(name)) {
             return Err(Box::new(std::io::Error::new(
@@ -1028,6 +1029,12 @@ impl EndpointBuilder {
             return Err(Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "endpoint subject can only have the > wildcard as its last token",
+            )));
+        }
+        if subject.split('.').next() == Some(SERVICE_API_PREFIX) {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "endpoint subject cannot have $SRV as its first token, it is reserved for discovery",
             )));
         }
         let handler_name = self.name.clone().unwrap_or_else(|| subject.clone());

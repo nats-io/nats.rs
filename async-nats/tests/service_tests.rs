@@ -794,6 +794,40 @@ mod service {
     }
 
     #[tokio::test]
+    async fn reserved_subjects() {
+        let server = nats_server::run_basic_server();
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+
+        let service = client
+            .service_builder()
+            .start("orders", "1.0.0")
+            .await
+            .unwrap();
+
+        for (endpoint, subject) in [
+            (service.endpoint_builder(), "$SRV"),
+            (service.endpoint_builder(), "$SRV.PING.orders"),
+            (service.endpoint_builder(), "$SRV.>"),
+            (service.group("$SRV").endpoint_builder(), "create"),
+            (service.group("$SRV").group("PING").endpoint_builder(), "*"),
+        ] {
+            let err_kind = endpoint
+                .add(subject)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{subject} was accepted"))
+                .downcast::<std::io::Error>()
+                .unwrap()
+                .kind();
+            assert_eq!(std::io::ErrorKind::InvalidInput, err_kind);
+        }
+
+        for subject in ["$SRVX.create", "$srv.create", "orders.$SRV", "*.PING", ">"] {
+            let _ = service.endpoint(subject).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn endpoint_added_again() {
         let server = nats_server::run_basic_server();
         let client = async_nats::connect(server.client_url()).await.unwrap();
