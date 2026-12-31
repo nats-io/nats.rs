@@ -172,7 +172,8 @@ pub struct Stats {
     /// Custom data added by [crate::service::Config::stats_handler]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
-    /// Queue group to which this endpoint is assigned to.
+    /// Queue group to which this endpoint is assigned to. Empty if it has none.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub queue_group: String,
 }
 
@@ -227,21 +228,21 @@ pub struct Info {
     pub name: String,
     /// Endpoint subject.
     pub subject: String,
-    /// Queue group to which this endpoint is assigned.
+    /// Queue group to which this endpoint is assigned. Empty if it has none.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub queue_group: String,
     /// Endpoint-specific metadata.
-    #[serde(default, deserialize_with = "null_meta_as_default")]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub metadata: HashMap<String, String>,
 }
 
-pub(crate) fn null_meta_as_default<'de, D>(
-    deserializer: D,
-) -> Result<HashMap<String, String>, D::Error>
+pub(crate) fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
 {
-    let metadata: Option<HashMap<String, String>> = Option::deserialize(deserializer)?;
-    Ok(metadata.unwrap_or_default())
+    let value: Option<T> = Option::deserialize(deserializer)?;
+    Ok(value.unwrap_or_default())
 }
 
 #[cfg(test)]

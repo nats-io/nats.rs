@@ -78,7 +78,7 @@ pub struct PingResponse {
     /// Service version.
     pub version: String,
     /// Additional metadata
-    #[serde(default, deserialize_with = "endpoint::null_meta_as_default")]
+    #[serde(default, deserialize_with = "endpoint::null_as_default")]
     pub metadata: HashMap<String, String>,
 }
 
@@ -95,7 +95,7 @@ pub struct Stats {
     // Service version.
     pub version: String,
     /// Additional metadata
-    #[serde(default, deserialize_with = "endpoint::null_meta_as_default")]
+    #[serde(default, deserialize_with = "endpoint::null_as_default")]
     pub metadata: HashMap<String, String>,
     #[serde(with = "rfc3339")]
     pub started: DateTime,
@@ -119,7 +119,7 @@ pub struct Info {
     /// Service version.
     pub version: String,
     /// Additional metadata
-    #[serde(default, deserialize_with = "endpoint::null_meta_as_default")]
+    #[serde(default, deserialize_with = "endpoint::null_as_default")]
     pub metadata: HashMap<String, String>,
     /// Info about all service endpoints.
     pub endpoints: Vec<endpoint::Info>,
@@ -159,7 +159,7 @@ impl ServiceBuilder {
             description: None,
             stats_handler: None,
             metadata: None,
-            queue_group: None,
+            queue_group: Some(DEFAULT_QUEUE_GROUP.to_string()),
         }
     }
 
@@ -192,13 +192,20 @@ impl ServiceBuilder {
         self
     }
 
+    /// No queue group, so that every instance of the service gets every request.
+    /// Groups and endpoints can still set their own.
+    pub fn no_queue_group(mut self) -> Self {
+        self.queue_group = None;
+        self
+    }
+
     /// Starts the service with configured options.
     pub async fn start<N: ToString, V: ToString>(
         self,
         name: N,
         version: V,
     ) -> Result<Service, Error> {
-        Service::add(
+        let mut service = Service::add(
             self.client,
             Config {
                 name: name.to_string(),
@@ -206,10 +213,13 @@ impl ServiceBuilder {
                 description: self.description,
                 stats_handler: self.stats_handler,
                 metadata: self.metadata,
-                queue_group: self.queue_group,
+                queue_group: None,
             },
         )
-        .await
+        .await?;
+        // `Config` cannot express this: `None` there means the default queue group.
+        service.root.queue_group = self.queue_group;
+        Ok(service)
     }
 }
 
@@ -426,7 +436,7 @@ impl Service {
                 stats: endpoints_state,
                 client,
                 shutdown_tx,
-                queue_group,
+                queue_group: Some(queue_group),
             },
             stats_handler,
             info,
@@ -570,7 +580,7 @@ pub struct Group {
     stats: Arc<Mutex<Endpoints>>,
     client: Client,
     shutdown_tx: Sender<()>,
-    queue_group: String,
+    queue_group: Option<String>,
 }
 
 impl Group {
@@ -629,9 +639,31 @@ impl Group {
         queue_group: Z,
     ) -> Group {
         Group {
-            queue_group: queue_group.to_string(),
+            queue_group: Some(queue_group.to_string()),
             ..self.group(prefix)
         }
+    }
+
+    /// Removes the queue group of this [Group], so that every instance of the [Service] gets every
+    /// request. Groups and endpoints created from it inherit that, but can still set their own.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), async_nats::Error> {
+    /// use async_nats::service::ServiceExt;
+    /// let client = async_nats::connect("demo.nats.io").await?;
+    /// let mut service = client.service_builder().start("service", "1.0.0").await?;
+    ///
+    /// let v1 = service.group("v1").no_queue_group();
+    /// let products = v1.endpoint("products").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn no_queue_group(mut self) -> Group {
+        self.queue_group = None;
+        self
     }
 
     /// Adds a new endpoint to the [Service] under current [Group]
@@ -930,7 +962,7 @@ pub struct EndpointBuilder {
     shutdown_tx: Sender<()>,
     name: Option<String>,
     metadata: Option<HashMap<String, String>>,
-    queue_group: String,
+    queue_group: Option<String>,
     prefix: String,
 }
 
@@ -952,7 +984,13 @@ impl EndpointBuilder {
 
     /// Custom queue group for the [Endpoint]. Otherwise, it will be derived from group or service.
     pub fn queue_group<S: ToString>(mut self, queue_group: S) -> EndpointBuilder {
-        self.queue_group = queue_group.to_string();
+        self.queue_group = Some(queue_group.to_string());
+        self
+    }
+
+    /// No queue group for the [Endpoint], so that every instance of the service gets every request.
+    pub fn no_queue_group(mut self) -> EndpointBuilder {
+        self.queue_group = None;
         self
     }
 
@@ -988,10 +1026,14 @@ impl EndpointBuilder {
             |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
             "_",
         );
-        let requests = self
-            .client
-            .queue_subscribe(subject.to_owned(), self.queue_group.to_string())
-            .await?;
+        let requests = match self.queue_group.clone() {
+            Some(queue_group) => {
+                self.client
+                    .queue_subscribe(subject.to_owned(), queue_group)
+                    .await?
+            }
+            None => self.client.subscribe(subject.to_owned()).await?,
+        };
         debug!("created service for endpoint {subject}");
 
         let shutdown_rx = self.shutdown_tx.subscribe();
@@ -1002,7 +1044,7 @@ impl EndpointBuilder {
                 stats: endpoint::Stats {
                     name,
                     subject,
-                    queue_group: self.queue_group,
+                    queue_group: self.queue_group.unwrap_or_default(),
                     ..Default::default()
                 },
                 handler_name,
@@ -1043,13 +1085,33 @@ mod tests {
             })),
             client,
             shutdown_tx: tokio::sync::broadcast::channel(1).0,
-            queue_group: "default".to_string(),
+            queue_group: Some("default".to_string()),
         };
 
         let new_group = group.group_with_queue_group("v1", "custom_queue");
 
         assert_eq!(new_group.prefix, "test.v1.");
-        assert_eq!(new_group.queue_group, "custom_queue");
+        assert_eq!(new_group.queue_group.as_deref(), Some("custom_queue"));
+    }
+
+    #[test]
+    fn test_parse_endpoint_without_queue_group() {
+        let missing = serde_json::json!({
+            "name": "add",
+            "subject": "add",
+            "num_requests": 0,
+            "num_errors": 0,
+            "last_error": "",
+        });
+        let mut null = missing.clone();
+        null["queue_group"] = serde_json::Value::Null;
+
+        for endpoint in [missing, null] {
+            let info: endpoint::Info = serde_json::from_value(endpoint.clone()).unwrap();
+            assert_eq!(info.queue_group, "");
+            let stats: endpoint::Stats = serde_json::from_value(endpoint).unwrap();
+            assert_eq!(stats.queue_group, "");
+        }
     }
 
     #[tokio::test]
