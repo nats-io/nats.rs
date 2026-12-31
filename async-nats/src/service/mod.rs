@@ -865,7 +865,10 @@ pub struct EndpointBuilder {
 }
 
 impl EndpointBuilder {
-    /// Name of the [Endpoint]. By default, the subject of the endpoint is used.
+    /// Name of the [Endpoint]. By default, the subject of the endpoint is used, with each dot
+    /// replaced by a dash and any other character a name cannot have by an underscore.
+    /// The name can only have A-Z, a-z, 0-9, dash, underscore. Adding an endpoint with any other
+    /// name returns an error.
     pub fn name<S: ToString>(mut self, name: S) -> EndpointBuilder {
         self.name = Some(name.to_string());
         self
@@ -885,12 +888,20 @@ impl EndpointBuilder {
 
     /// Finalizes the builder and adds the [Endpoint].
     pub async fn add<S: ToString>(self, subject: S) -> Result<Endpoint, Error> {
+        if self.name.as_ref().is_some_and(|name| !NAME.is_match(name)) {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "endpoint name is not a valid string (only A-Z, a-z, 0-9, _, - are allowed)",
+            )));
+        }
         let subject = self.prefix + &subject.to_string();
-        let endpoint_name = self.name.clone().unwrap_or_else(|| subject.clone());
-        let name = self
-            .name
-            .clone()
-            .unwrap_or_else(|| subject.clone().replace('.', "-"));
+        let endpoint_name = self.name.unwrap_or_else(|| subject.clone());
+        // Changes only a name taken from the subject. Tools that validate the responses would ignore
+        // the whole service if one was invalid.
+        let name = endpoint_name.replace('.', "-").replace(
+            |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
+            "_",
+        );
         let requests = self
             .client
             .queue_subscribe(subject.to_owned(), self.queue_group.to_string())

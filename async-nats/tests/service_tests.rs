@@ -14,7 +14,7 @@
 #[cfg(feature = "service")]
 mod service {
     use async_nats::client::PublishErrorKind;
-    use async_nats::service::{self, Info, ServiceExt, Stats};
+    use async_nats::service::{self, endpoint::Endpoint, Info, ServiceExt, Stats};
     use futures_util::StreamExt;
     use jsonschema::JSONSchema;
     use std::error::Error;
@@ -32,6 +32,14 @@ mod service {
             .await
             .unwrap();
         (server, client, service)
+    }
+
+    fn assert_invalid_input(result: Result<Endpoint, async_nats::Error>, input: &str) {
+        let err = result
+            .err()
+            .unwrap_or_else(|| panic!("{input:?} was accepted"));
+        let err = err.downcast::<std::io::Error>().unwrap();
+        assert_eq!(std::io::ErrorKind::InvalidInput, err.kind());
     }
 
     #[tokio::test]
@@ -454,6 +462,51 @@ mod service {
         assert!(stats.average_processing_time.is_zero());
         assert!(stats.last_error.is_none());
         assert_eq!(before.started, after.started);
+    }
+
+    #[tokio::test]
+    async fn endpoint_name_validation() {
+        let (_server, _client, service) = orders().await;
+
+        for name in ["my.ep", "bad ep", "orders.*", ">", ""] {
+            let endpoint = service.endpoint_builder().name(name);
+            assert_invalid_input(endpoint.add("explicit.ep").await, name);
+        }
+        assert!(service.info().await.endpoints.is_empty());
+
+        let _valid = service
+            .endpoint_builder()
+            .name("my-ep_1")
+            .add("explicit.ep")
+            .await
+            .unwrap();
+        assert_eq!("my-ep_1", service.info().await.endpoints[0].name);
+    }
+
+    #[tokio::test]
+    async fn derived_endpoint_names() {
+        let (_server, _client, service) = orders().await;
+
+        // Without a name, it is the subject with every character a name cannot have replaced.
+        let mut _endpoints = Vec::new();
+        for (subject, name) in [
+            ("add", "add"),
+            ("orders.create_v1", "orders-create_v1"),
+            ("orders.*.create", "orders-_-create"),
+            ("returns.>", "returns-_"),
+            ("orders/create", "orders_create"),
+            ("zamówienia", "zam_wienia"),
+        ] {
+            _endpoints.push(service.endpoint(subject).await.unwrap());
+            let endpoints = service.info().await.endpoints;
+            let endpoint = endpoints.iter().find(|info| info.subject == subject);
+            assert_eq!(name, endpoint.unwrap().name, "{subject}");
+        }
+
+        // The prefix of a group is a part of the name.
+        let _grouped = service.group("v1").endpoint("add").await.unwrap();
+        let endpoints = service.info().await.endpoints;
+        assert!(endpoints.iter().any(|info| info.name == "v1-add"));
     }
 
     #[tokio::test]
