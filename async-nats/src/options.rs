@@ -15,10 +15,6 @@ use crate::auth::Auth;
 use crate::connector;
 use crate::connector::{ReconnectToServer, ReconnectToServerCallback, Server};
 use crate::{Client, ConnectError, Event, ServerInfo, ToServerAddrs};
-#[cfg(feature = "nkeys")]
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-#[cfg(feature = "nkeys")]
-use base64::engine::Engine;
 use futures_util::Future;
 use std::fmt::Formatter;
 use std::net::SocketAddr;
@@ -367,24 +363,17 @@ impl ConnectOptions {
     /// ```no_run
     /// # #[tokio::main]
     /// # async fn main() -> Result<(), async_nats::ConnectError> {
-    /// let seed = "SUANQDPB2RUOE4ETUA26CNX7FUKE5ZZKFCQIIW63OX225F2CO7UEXTM7ZY";
-    /// let key_pair = std::sync::Arc::new(nkeys::KeyPair::from_seed(seed).unwrap());
-    /// // load jwt from creds file or other secure source
-    /// async fn load_jwt() -> std::io::Result<String> {
-    ///     todo!();
+    /// // Sign the server nonce using your Ed25519 signing key (e.g. `nkeys` or a custom signer).
+    /// async fn sign_nonce(_nonce: Vec<u8>) -> Result<Vec<u8>, async_nats::AuthError> {
+    ///     Ok(vec![0u8; 64])
     /// }
-    /// let jwt = load_jwt().await?;
-    /// let nc = async_nats::ConnectOptions::with_jwt(jwt, move |nonce| {
-    ///     let key_pair = key_pair.clone();
-    ///     async move { key_pair.sign(&nonce).map_err(async_nats::AuthError::new) }
-    /// })
-    /// .connect("localhost")
-    /// .await?;
+    /// let jwt = "eyJ0eXAiOiJqd3QiLCJhbGciOiJlZDI1NTE5LW5rZXkifQ...".to_string();
+    /// let nc = async_nats::ConnectOptions::with_jwt(jwt, sign_nonce)
+    ///     .connect("localhost")
+    ///     .await?;
     /// # Ok(())
     /// # }
     /// ```
-    #[cfg(feature = "nkeys")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "nkeys")))]
     pub fn with_jwt<F, Fut>(jwt: String, sign_cb: F) -> Self
     where
         F: Fn(Vec<u8>) -> Fut + Send + Sync + 'static,
@@ -402,25 +391,18 @@ impl ConnectOptions {
     /// ```no_run
     /// # #[tokio::main]
     /// # async fn main() -> Result<(), async_nats::ConnectError> {
-    /// let seed = "SUANQDPB2RUOE4ETUA26CNX7FUKE5ZZKFCQIIW63OX225F2CO7UEXTM7ZY";
-    /// let key_pair = std::sync::Arc::new(nkeys::KeyPair::from_seed(seed).unwrap());
-    /// // load jwt from creds file or other secure source
-    /// async fn load_jwt() -> std::io::Result<String> {
-    ///     todo!();
+    /// // Sign the server nonce using your Ed25519 signing key (e.g. `nkeys` or a custom signer).
+    /// async fn sign_nonce(_nonce: Vec<u8>) -> Result<Vec<u8>, async_nats::AuthError> {
+    ///     Ok(vec![0u8; 64])
     /// }
-    /// let jwt = load_jwt().await?;
+    /// let jwt = "eyJ0eXAiOiJqd3QiLCJhbGciOiJlZDI1NTE5LW5rZXkifQ...".to_string();
     /// let nc = async_nats::ConnectOptions::new()
-    ///     .jwt(jwt, move |nonce| {
-    ///         let key_pair = key_pair.clone();
-    ///         async move { key_pair.sign(&nonce).map_err(async_nats::AuthError::new) }
-    ///     })
+    ///     .jwt(jwt, sign_nonce)
     ///     .connect("localhost")
     ///     .await?;
     /// # Ok(())
     /// # }
     /// ```
-    #[cfg(feature = "nkeys")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "nkeys")))]
     pub fn jwt<F, Fut>(mut self, jwt: String, sign_cb: F) -> Self
     where
         F: Fn(Vec<u8>) -> Fut + Send + Sync + 'static,
@@ -434,7 +416,7 @@ impl ConnectOptions {
                 let sig = sign_cb(nonce.as_bytes().to_vec())
                     .await
                     .map_err(AuthError::new)?;
-                Ok(URL_SAFE_NO_PAD.encode(sig))
+                Ok(crate::auth::encode_base64_url_nopad(&sig))
             })
         }));
 
