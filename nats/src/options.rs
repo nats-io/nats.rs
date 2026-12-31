@@ -222,7 +222,7 @@ impl Options {
     /// ------END NATS USER JWT------
     ///
     /// ************************* IMPORTANT *************************
-    /// NKEY Seed printed below can be used sign and prove identity.
+    /// NKEY Seed printed below can be used to sign and prove identity.
     /// NKEYs are sensitive and should be treated as secrets.
     ///
     /// -----BEGIN USER NKEY SEED-----

@@ -53,7 +53,7 @@ impl Consumer<Config> {
     ///
     /// ```no_run
     /// # #[tokio::main]
-    /// # async fn mains() -> Result<(), async_nats::Error> {
+    /// # async fn main() -> Result<(), async_nats::Error> {
     /// use futures_util::StreamExt;
     /// use futures_util::TryStreamExt;
     ///
@@ -161,14 +161,14 @@ impl Consumer<Config> {
         Ok(())
     }
 
-    /// Returns a batch of specified number of messages, or if there are less messages on the
-    /// [Stream] than requested, returns all available messages.
+    /// Returns a batch containing the specified number of messages, or if fewer messages
+    /// are available in the [Stream], returns all available messages.
     ///
     /// # Example
     ///
     /// ```no_run
     /// # #[tokio::main]
-    /// # async fn mains() -> Result<(), async_nats::Error> {
+    /// # async fn main() -> Result<(), async_nats::Error> {
     /// use futures_util::StreamExt;
     /// use futures_util::TryStreamExt;
     ///
@@ -219,7 +219,7 @@ impl Consumer<Config> {
     ///
     /// ```no_run
     /// # #[tokio::main]
-    /// # async fn mains() -> Result<(), async_nats::Error> {
+    /// # async fn main() -> Result<(), async_nats::Error> {
     /// use futures_util::StreamExt;
     /// use futures_util::TryStreamExt;
     ///
@@ -265,7 +265,7 @@ impl Consumer<Config> {
     ///
     /// ```no_run
     /// # #[tokio::main]
-    /// # async fn mains() -> Result<(), async_nats::Error> {
+    /// # async fn main() -> Result<(), async_nats::Error> {
     /// use futures_util::StreamExt;
     /// use futures_util::TryStreamExt;
     ///
@@ -518,7 +518,7 @@ impl Consumer<OrderedConfig> {
     ///
     /// ```no_run
     /// # #[tokio::main]
-    /// # async fn mains() -> Result<(), async_nats::Error> {
+    /// # async fn main() -> Result<(), async_nats::Error> {
     /// use futures_util::StreamExt;
     /// use futures_util::TryStreamExt;
     ///

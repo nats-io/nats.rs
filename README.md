@@ -44,7 +44,7 @@ stable, yet versioned <1.0.0, like `rustls`, which might introduce breaking chan
 
 #### Feature flags
 
-Feature flags are Documented in `Cargo.toml` and can be viewed [here](https://docs.rs/crate/async-nats/latest/source/Cargo.toml.orig).
+Feature flags are documented in `Cargo.toml` and can be viewed [here](https://docs.rs/crate/async-nats/latest/source/Cargo.toml.orig).
 
 ##### Datetime backend (`time` vs `chrono`)
 

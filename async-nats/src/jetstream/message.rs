@@ -433,7 +433,7 @@ impl Message {
     /// if this is a `JetStream` message.
     pub fn info(&self) -> Result<Info<'_>, Error> {
         let reply: &str = self.reply.as_ref().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "did not found reply subject")
+            std::io::Error::new(std::io::ErrorKind::NotFound, "reply subject not found ")
         })?;
         parse_info(reply)
     }
@@ -451,7 +451,7 @@ pub(crate) fn parse_info(mut reply: &str) -> Result<Info<'_>, Error> {
 
     if !reply.starts_with(PREFIX) {
         return Err(Box::new(std::io::Error::other(
-            "did not found proper prefix",
+            "expected a JetStream acknowledgement subject prefix",
         )));
     }
 

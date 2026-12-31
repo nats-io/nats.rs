@@ -27,7 +27,7 @@ async fn main() -> Result<(), async_nats::Error> {
             ..Default::default()
         })
         .await?
-        // Then, on that `Stream` use method to create Consumer and bind to it too.
+        // Then use that `Stream` to create and bind a Consumer.
         .create_consumer(jetstream::consumer::push::Config {
             deliver_subject: inbox.clone(),
             inactive_threshold: Duration::from_secs(60),
