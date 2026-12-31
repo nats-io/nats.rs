@@ -15,11 +15,13 @@
 mod service {
     use async_nats::client::PublishErrorKind;
     use async_nats::service::{self, endpoint::Endpoint, Info, Request, ServiceExt, Stats};
-    use futures_util::StreamExt;
+    use futures_util::{FutureExt, StreamExt};
     use jsonschema::JSONSchema;
     use serde::de::DeserializeOwned;
     use std::error::Error;
     use std::fmt::Display;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use std::{collections::HashMap, str::from_utf8};
     use tracing::debug;
 
@@ -997,6 +999,77 @@ mod service {
             response,
             serde_json::to_value(service.stats().await).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn stats_handler_panic() {
+        let server = nats_server::run_basic_server();
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+
+        let service = client
+            .service_builder()
+            .stats_handler(|endpoint, stats| {
+                assert_ne!("broken", endpoint);
+                // It is given the stats without the data of an earlier call.
+                assert_eq!(None, stats.data);
+                serde_json::json!([endpoint, stats.subject])
+            })
+            .start("orders", "1.0.0")
+            .await
+            .unwrap();
+        let broken = service.endpoint_builder().name("broken");
+        let _broken = broken.add("orders.broken").await.unwrap();
+        let mut endpoint = service.endpoint("orders.create").await.unwrap();
+
+        // Only the endpoint the handler panicked for has no data. The other has no name, so the
+        // handler is given its subject. `stats` does not depend on an earlier STATS request.
+        let stats = service.stats().await;
+        for stats in [stats, discover(&client, "$SRV.STATS.orders").await] {
+            assert_eq!(None, stats.endpoints[0].data);
+            assert_eq!("orders-create", stats.endpoints[1].name);
+            let data = stats.endpoints[1].data.as_ref();
+            let expected = serde_json::json!(["orders.create", "orders.create"]);
+            assert_eq!(Some(&expected), data);
+        }
+
+        // The service still answers discovery and its own requests.
+        client.request("$SRV.PING.orders", "".into()).await.unwrap();
+        let request = next_request(&client, &mut endpoint, "orders.create").await;
+        request.respond(Ok("".into())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stats_handler_uses_endpoint() {
+        let server = nats_server::run_basic_server();
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+
+        // The handler responds to a request, then drops it and its endpoint. A thread does the
+        // work, so that the test fails instead of hanging when a lock is in the way.
+        let held: Arc<Mutex<Option<(Endpoint, Request)>>> = Default::default();
+        let service = client
+            .service_builder()
+            .stats_handler({
+                let held = held.clone();
+                move |_, _| {
+                    let (endpoint, request) = held.lock().unwrap().take().unwrap();
+                    let (sender, receiver) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        request.respond(Ok("".into())).now_or_never();
+                        drop((endpoint, request));
+                        sender.send(()).ok();
+                    });
+                    serde_json::json!(receiver.recv_timeout(Duration::from_secs(5)).is_ok())
+                }
+            })
+            .start("orders", "1.0.0")
+            .await
+            .unwrap();
+        let mut endpoint = service.endpoint("add").await.unwrap();
+        let request = next_request(&client, &mut endpoint, "add").await;
+        *held.lock().unwrap() = Some((endpoint, request));
+
+        let response: Stats = discover(&client, "$SRV.STATS.orders").await;
+        assert_eq!(Some(serde_json::json!(true)), response.endpoints[0].data);
     }
 
     #[tokio::test]

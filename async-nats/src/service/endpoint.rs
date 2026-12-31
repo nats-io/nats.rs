@@ -124,6 +124,7 @@ impl Drop for Endpoint {
 /// State of a single endpoint.
 #[derive(Debug)]
 pub(crate) struct Inner {
+    /// Without `data`, which the stats handler provides for each response.
     pub(crate) stats: Stats,
     /// Name passed to [Config::stats_handler]: the name set by the user, or the subject.
     pub(crate) handler_name: String,
