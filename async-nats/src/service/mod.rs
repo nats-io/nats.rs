@@ -22,6 +22,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -37,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 use tokio::{
     runtime::Handle,
-    sync::mpsc::Sender,
+    sync::{mpsc::Sender, oneshot},
     task::{unconstrained, JoinHandle},
 };
 use tracing::{debug, error, warn};
@@ -68,9 +69,13 @@ static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9\-_]+$")
 #[derive(Debug)]
 pub(crate) struct Endpoints {
     pub(crate) endpoints: BTreeMap<u64, endpoint::Inner>,
-    /// Whether the service was stopped, so that no endpoint can be added anymore.
-    stopped: bool,
+    /// For the endpoints that are added. None once the service was stopped, so that none can be.
+    guard: Option<Guard>,
 }
+
+/// Held by the discovery task, each [Endpoint] that has not ended, and each [Request]. [Stopped]
+/// completes when the last one is dropped.
+pub(crate) type Guard = Arc<oneshot::Sender<()>>;
 
 /// Stops the service, at the latest when it is dropped. Shared by the [Service] and every [Group]
 /// and [`EndpointBuilder`] made from it.
@@ -91,7 +96,7 @@ impl Shutdown {
         let mut sids = self.discovery.clone();
         {
             let mut state = self.state.lock().unwrap();
-            state.stopped = true;
+            state.guard = None;
             sids.extend(state.endpoints.keys());
         }
         let sender = self.sender.clone();
@@ -112,7 +117,7 @@ impl Shutdown {
 
 impl Drop for Shutdown {
     fn drop(&mut self) {
-        if !self.state.lock().unwrap().stopped {
+        if self.state.lock().unwrap().guard.is_some() {
             self.drain();
         }
     }
@@ -402,6 +407,28 @@ pub struct Service {
     stats_handler: Arc<Mutex<Option<StatsHandler>>>,
     info: Info,
     started: DateTime,
+    stopped: Stopped,
+}
+
+/// Future returned by [Service::stop]. It completes once the service has finished: it no longer
+/// answers discovery requests, each [Endpoint] was read to its end or dropped, and each [Request]
+/// was dropped. It gets there as well when the client is closed meanwhile.
+///
+/// It never completes while an [Endpoint] is neither read to its end nor dropped, or while a
+/// [Request] is kept. So do not await it in the task that still has to read an endpoint. Without a
+/// connection it waits until the client reconnects or gives up, so limit the wait with a timeout.
+///
+/// Dropping it changes nothing, the service stops anyway.
+#[derive(Debug)]
+pub struct Stopped(oneshot::Receiver<()>);
+
+impl Future for Stopped {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        // Nothing is ever sent, so this is ready once the last `Guard` is dropped.
+        Pin::new(&mut self.0).poll(cx).map(|_| ())
+    }
 }
 
 impl Service {
@@ -420,9 +447,11 @@ impl Service {
                 "service name is not a valid string (only A-Z, a-z, 0-9, _, - are allowed)",
             )));
         }
+        let (guard, stopped) = oneshot::channel();
+        let guard = Arc::new(guard);
         let endpoints_state = Arc::new(Mutex::new(Endpoints {
             endpoints: BTreeMap::new(),
-            stopped: false,
+            guard: Some(guard.clone()),
         }));
         let stats_handler = Arc::new(Mutex::new(config.stats_handler));
 
@@ -467,6 +496,7 @@ impl Service {
             let stats_handler = stats_handler.clone();
             let client = client.clone();
             async move {
+                let _guard = guard;
                 loop {
                     tokio::select! {
                         Some(ping) = pings.next() => {
@@ -506,6 +536,7 @@ impl Service {
             stats_handler,
             info,
             started,
+            stopped: Stopped(stopped),
         })
     }
     /// Stops this instance of the [Service].
@@ -513,8 +544,9 @@ impl Service {
     /// be scaled down by one instance. If it was the only running instance, it will effectively
     /// remove the service entirely.
     ///
-    /// Each [Endpoint] is stopped as [`Endpoint::stop`] does. The service has stopped once all of
-    /// their streams have ended, which this function does not wait for.
+    /// Each [Endpoint] is stopped as [`Endpoint::stop`] does. This function does not wait until its
+    /// requests are read, but the future it returns does: await [Stopped], then flush the client,
+    /// before closing it or exiting the process.
     ///
     /// # Examples
     ///
@@ -526,20 +558,23 @@ impl Service {
     /// let client = async_nats::connect("demo.nats.io").await?;
     /// let service = client.service_builder().start("generator", "1.0.0").await?;
     /// let mut endpoint = service.endpoint("get").await?;
+    /// tokio::spawn(async move {
+    ///     while let Some(request) = endpoint.next().await {
+    ///         request.respond(Ok("hello".into())).await.ok();
+    ///     }
+    /// });
     ///
-    /// service.stop().await?;
-    /// while let Some(request) = endpoint.next().await {
-    ///     request.respond(Ok("hello".into())).await?;
-    /// }
+    /// let stopped = service.stop().await?;
+    /// stopped.await;
     /// client.flush().await?;
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn stop(self) -> Result<(), Error> {
+    pub async fn stop(self) -> Result<Stopped, Error> {
         if let Some(rest) = self.root.shutdown.drain() {
             rest.await?;
         }
-        Ok(())
+        Ok(self.stopped)
     }
 
     /// Resets [Stats] of the [Service] instance.
@@ -910,6 +945,8 @@ struct Counter {
     // Both are only used while `stats` is locked.
     counted: AtomicBool,
     failed: AtomicBool,
+    /// Dropped once the request is counted.
+    _guard: Option<Guard>,
 }
 
 impl Counter {
@@ -1155,9 +1192,9 @@ impl EndpointBuilder {
 
         let mut state = self.shutdown.state.lock().unwrap();
         // Checked only now, since the service can be stopped while the endpoint subscribes.
-        if state.stopped {
+        let Some(guard) = state.guard.clone() else {
             return Err(Box::new(std::io::Error::other("the service is stopped")));
-        }
+        };
         state.endpoints.insert(
             requests.sid,
             endpoint::Inner {
@@ -1176,6 +1213,7 @@ impl EndpointBuilder {
             requests,
             stats: self.shutdown.state.clone(),
             client: self.client.clone(),
+            guard: Some(guard),
         })
     }
 }
@@ -1330,6 +1368,21 @@ mod tests {
         drop((endpoint, commands, subscriptions));
 
         service.stop().await.unwrap();
+    }
+
+    /// `Stopped` waits until discovery has ended, here because the client is closed.
+    #[tokio::test]
+    async fn stopped_waits_for_discovery() {
+        let (service, endpoint, commands, subscriptions) = service().await;
+        drop(endpoint);
+
+        let mut stopped = service.stop().await.unwrap();
+        assert!((&mut stopped).now_or_never().is_none());
+
+        drop((commands, subscriptions));
+        timeout(Duration::from_secs(5), stopped)
+            .await
+            .expect("the service did not stop");
     }
 
     #[tokio::test]

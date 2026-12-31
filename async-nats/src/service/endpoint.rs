@@ -24,7 +24,7 @@ use tracing::{debug, trace};
 
 use crate::{Client, Subscriber};
 
-use super::{error, Counter, Endpoints, Request};
+use super::{error, Counter, Endpoints, Guard, Request};
 
 /// Stream of the [Requests][Request] to an endpoint of a [Service][super::Service].
 ///
@@ -35,6 +35,8 @@ pub struct Endpoint {
     pub(crate) requests: Subscriber,
     pub(crate) stats: Arc<Mutex<Endpoints>>,
     pub(crate) client: Client,
+    /// None once the stream has ended. Last, so that `requests` unsubscribes before this is dropped.
+    pub(crate) guard: Option<Guard>,
 }
 
 impl Stream for Endpoint {
@@ -46,6 +48,7 @@ impl Stream for Endpoint {
     ) -> std::task::Poll<Option<Self::Item>> {
         trace!("polling for next request");
         let Some(message) = ready!(self.requests.poll_next_unpin(cx)) else {
+            self.guard = None;
             return Poll::Ready(None);
         };
         debug!("got next message");
@@ -58,6 +61,7 @@ impl Stream for Endpoint {
                 stats: self.stats.clone(),
                 counted: false.into(),
                 failed: false.into(),
+                _guard: self.guard.clone(),
             },
         }))
     }

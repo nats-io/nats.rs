@@ -1490,6 +1490,58 @@ mod service {
     }
 
     #[tokio::test]
+    async fn stopped_waits_for_endpoints() {
+        let (_server, client, service) = orders().await;
+        let group = service.group("v1");
+        let mut create = service.endpoint("create").await.unwrap();
+        let mut cancel = service.endpoint("cancel").await.unwrap();
+        // Stopped on its own, it still has to be read to its end.
+        cancel.stop().await.unwrap();
+
+        let mut stopped = service.stop().await.unwrap();
+        assert!(create.next().await.is_none());
+        // Once this is refused, discovery has ended too.
+        client
+            .request("$SRV.PING.orders", "".into())
+            .await
+            .unwrap_err();
+
+        // The other endpoint is neither read to its end nor dropped.
+        assert!((&mut stopped).now_or_never().is_none());
+
+        drop(cancel);
+        tokio::time::timeout(Duration::from_secs(5), stopped)
+            .await
+            .expect("the service did not stop");
+        // Neither an ended endpoint nor a group keeps the service from completing.
+        drop((create, group));
+    }
+
+    #[tokio::test]
+    async fn stopped_waits_for_requests() {
+        let (_server, client, service) = orders().await;
+        let mut endpoint = service.endpoint("add").await.unwrap();
+        let request = next_request(&client, &mut endpoint, "add").await;
+
+        let mut stopped = service.stop().await.unwrap();
+        assert!(endpoint.next().await.is_none());
+        // Once this is refused, discovery has ended too.
+        client
+            .request("$SRV.PING.orders", "".into())
+            .await
+            .unwrap_err();
+
+        // The request is still held after it was answered.
+        request.respond(Ok("".into())).await.unwrap();
+        assert!((&mut stopped).now_or_never().is_none());
+
+        drop(request);
+        tokio::time::timeout(Duration::from_secs(5), stopped)
+            .await
+            .expect("the service did not stop");
+    }
+
+    #[tokio::test]
     #[cfg(not(target_os = "windows"))]
     async fn cross_clients_tests() {
         use std::process::Command;
