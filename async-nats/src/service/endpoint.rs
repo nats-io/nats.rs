@@ -26,11 +26,15 @@ use crate::{Client, Subscriber};
 
 use super::{error, Endpoints, Request, ShutdownReceiverFuture};
 
+/// Stream of the [Requests][Request] to an endpoint of a [Service][super::Service].
+///
+/// The service lists the endpoint in its [Info][super::Info] and [Stats][super::Stats] until the
+/// endpoint is dropped, even if it is stopped before. To keep its final stats, read them first.
+#[must_use = "an endpoint is removed from its service when it is dropped"]
 pub struct Endpoint {
     pub(crate) requests: Subscriber,
     pub(crate) stats: Arc<Mutex<Endpoints>>,
     pub(crate) client: Client,
-    pub(crate) endpoint: String,
     pub(crate) shutdown: Option<tokio::sync::broadcast::Receiver<()>>,
     pub(crate) shutdown_future: Option<ShutdownReceiverFuture>,
 }
@@ -79,7 +83,7 @@ impl Stream for Endpoint {
                         stats: self.stats.clone(),
                         client: self.client.clone(),
                         message,
-                        endpoint: self.endpoint.clone(),
+                        endpoint: self.requests.sid,
                     })),
                     None => Poll::Ready(None),
                 }
@@ -107,61 +111,32 @@ impl Endpoint {
     }
 }
 
-/// Stats of a single endpoint.
-/// Right now, there is only one business endpoint, all other are internals.
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
-pub(crate) struct Inner {
-    // Response type.
-    #[serde(rename = "type")]
-    pub(crate) kind: String,
-    /// Endpoint name.
-    pub(crate) name: String,
-    /// The subject on which the endpoint is registered
-    pub(crate) subject: String,
-    /// Endpoint specific metadata
-    pub(crate) metadata: HashMap<String, String>,
-    /// Number of requests handled.
-    #[serde(rename = "num_requests")]
-    pub(crate) requests: usize,
-    /// Number of errors occurred.
-    #[serde(rename = "num_errors")]
-    pub(crate) errors: usize,
-    /// Total processing time for all requests.
-    #[serde(default, with = "serde_nanos")]
-    pub(crate) processing_time: std::time::Duration,
-    /// Average processing time for request.
-    #[serde(default, with = "serde_nanos")]
-    pub(crate) average_processing_time: std::time::Duration,
-    /// Last error that occurred.
-    pub(crate) last_error: Option<error::Error>,
-    /// Custom data added by [Config::stats_handler]
-    pub(crate) data: Option<serde_json::Value>,
-    /// Queue group to which this endpoint is assigned to.
-    pub(crate) queue_group: String,
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        self.stats
+            .lock()
+            .unwrap()
+            .endpoints
+            .remove(&self.requests.sid);
+    }
 }
 
-impl From<Inner> for Stats {
-    fn from(inner: Inner) -> Self {
-        Stats {
-            name: inner.name,
-            subject: inner.subject,
-            requests: inner.requests,
-            errors: inner.errors,
-            processing_time: inner.processing_time,
-            average_processing_time: inner.average_processing_time,
-            last_error: inner.last_error,
-            data: inner.data,
-            queue_group: inner.queue_group,
-        }
-    }
+/// State of a single endpoint.
+#[derive(Debug)]
+pub(crate) struct Inner {
+    pub(crate) stats: Stats,
+    /// Name passed to [Config::stats_handler]: the name set by the user, or the subject.
+    pub(crate) handler_name: String,
+    /// Endpoint specific metadata
+    pub(crate) metadata: HashMap<String, String>,
 }
 
 impl From<&Inner> for Info {
     fn from(inner: &Inner) -> Self {
         Info {
-            name: inner.name.clone(),
-            subject: inner.subject.clone(),
-            queue_group: inner.queue_group.clone(),
+            name: inner.stats.name.clone(),
+            subject: inner.stats.subject.clone(),
+            queue_group: inner.stats.queue_group.clone(),
             metadata: inner.metadata.clone(),
         }
     }

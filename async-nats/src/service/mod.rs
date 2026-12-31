@@ -14,7 +14,7 @@
 pub mod error;
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fmt::Display,
     pin::Pin,
     sync::{Arc, Mutex},
@@ -54,10 +54,11 @@ static SEMVER: LazyLock<Regex> = LazyLock::new(|| {
 // From ADR-33: Name can only have A-Z, a-z, 0-9, dash, underscore.
 static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9\-_]+$").unwrap());
 
-/// Represents state for all endpoints.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Represents state for all endpoints that were not dropped yet, by the id of their subscription,
+/// which is also the order they were added in.
+#[derive(Debug)]
 pub(crate) struct Endpoints {
-    pub(crate) endpoints: HashMap<String, endpoint::Inner>,
+    pub(crate) endpoints: BTreeMap<u64, endpoint::Inner>,
 }
 
 /// Response for `PING` requests.
@@ -347,7 +348,7 @@ impl Service {
             )));
         }
         let endpoints_state = Arc::new(Mutex::new(Endpoints {
-            endpoints: HashMap::new(),
+            endpoints: BTreeMap::new(),
         }));
 
         let queue_group = config
@@ -404,9 +405,9 @@ impl Service {
                             let Some(reply) = stats_request.reply else { continue };
                             if let Some(stats_callback) = stats_callback.as_mut() {
                                 let mut endpoint_stats_locked = endpoints_state.lock().unwrap();
-                                for (key, value) in &mut endpoint_stats_locked.endpoints {
-                                    let data = stats_callback.0(key.to_string(), value.clone().into());
-                                    value.data = Some(data);
+                                for value in endpoint_stats_locked.endpoints.values_mut() {
+                                    let data = stats_callback.0(value.handler_name.clone(), value.stats.clone());
+                                    value.stats.data = Some(data);
                                 }
                             }
                             let stats = stats_with_endpoints(&info, started, &endpoints_state);
@@ -424,7 +425,6 @@ impl Service {
                 stats: endpoints_state,
                 client,
                 shutdown_tx,
-                subjects: Arc::new(Mutex::new(Vec::new())),
                 queue_group,
             },
             info,
@@ -446,12 +446,13 @@ impl Service {
 
     /// Resets [Stats] of the [Service] instance.
     pub async fn reset(&mut self) {
-        for value in self.root.stats.lock().unwrap().endpoints.values_mut() {
-            value.errors = 0;
-            value.processing_time = Duration::default();
-            value.requests = 0;
-            value.average_processing_time = Duration::default();
-            value.last_error = None;
+        let mut state = self.root.stats.lock().unwrap();
+        for endpoint::Inner { stats, .. } in state.endpoints.values_mut() {
+            stats.errors = 0;
+            stats.processing_time = Duration::default();
+            stats.requests = 0;
+            stats.average_processing_time = Duration::default();
+            stats.last_error = None;
         }
     }
 
@@ -561,7 +562,6 @@ pub struct Group {
     stats: Arc<Mutex<Endpoints>>,
     client: Client,
     shutdown_tx: Sender<()>,
-    subjects: Arc<Mutex<Vec<String>>>,
     queue_group: String,
 }
 
@@ -594,7 +594,6 @@ impl Group {
             stats: self.stats.clone(),
             client: self.client.clone(),
             shutdown_tx: self.shutdown_tx.clone(),
-            subjects: self.subjects.clone(),
             queue_group: self.queue_group.clone(),
         }
     }
@@ -671,7 +670,6 @@ impl Group {
             shutdown_tx: self.shutdown_tx.clone(),
             name: None,
             metadata: None,
-            subjects: self.subjects.clone(),
             queue_group: self.queue_group.clone(),
             prefix: self.prefix.clone(),
         }
@@ -740,8 +738,7 @@ fn stats_with_endpoints(
         .unwrap()
         .endpoints
         .values()
-        .cloned()
-        .map(Into::into)
+        .map(|endpoint| endpoint.stats.clone())
         .collect();
     Stats {
         kind: "io.nats.micro.v1.stats_response".to_string(),
@@ -764,7 +761,8 @@ pub struct Request {
     issued: Instant,
     client: Client,
     pub message: Message,
-    endpoint: String,
+    /// Key of the endpoint in `stats`.
+    endpoint: u64,
     stats: Arc<Mutex<Endpoints>>,
 }
 
@@ -844,16 +842,10 @@ impl Request {
                 }
             }
             Err(err) => {
-                self.stats
-                    .lock()
-                    .unwrap()
-                    .endpoints
-                    .entry(self.endpoint.clone())
-                    .and_modify(|stats| {
-                        stats.last_error = Some(err.clone());
-                        stats.errors += 1;
-                    })
-                    .or_default();
+                if let Some(inner) = self.stats.lock().unwrap().endpoints.get_mut(&self.endpoint) {
+                    inner.stats.last_error = Some(err.clone());
+                    inner.stats.errors += 1;
+                }
                 headers.insert(NATS_SERVICE_ERROR, err.status.as_str());
                 headers.insert(NATS_SERVICE_ERROR_CODE, err.code.to_string().as_str());
                 self.client
@@ -863,7 +855,10 @@ impl Request {
         };
         let elapsed = self.issued.elapsed();
         let mut stats = self.stats.lock().unwrap();
-        let stats = stats.endpoints.get_mut(self.endpoint.as_str()).unwrap();
+        // The endpoint may be dropped by now, with its stats.
+        let Some(endpoint::Inner { stats, .. }) = stats.endpoints.get_mut(&self.endpoint) else {
+            return result;
+        };
         stats.requests += 1;
         stats.processing_time += elapsed;
         stats.average_processing_time = {
@@ -881,7 +876,6 @@ pub struct EndpointBuilder {
     shutdown_tx: Sender<()>,
     name: Option<String>,
     metadata: Option<HashMap<String, String>>,
-    subjects: Arc<Mutex<Vec<String>>>,
     queue_group: String,
     prefix: String,
 }
@@ -933,10 +927,10 @@ impl EndpointBuilder {
                 "endpoint subject cannot have $SRV as its first token, it is reserved for discovery",
             )));
         }
-        let endpoint_name = self.name.unwrap_or_else(|| subject.clone());
+        let handler_name = self.name.unwrap_or_else(|| subject.clone());
         // Changes only a name taken from the subject. Tools that validate the responses would ignore
         // the whole service if one was invalid.
-        let name = endpoint_name.replace('.', "-").replace(
+        let name = handler_name.replace('.', "-").replace(
             |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
             "_",
         );
@@ -948,23 +942,23 @@ impl EndpointBuilder {
 
         let shutdown_rx = self.shutdown_tx.subscribe();
 
-        let mut stats = self.stats.lock().unwrap();
-        stats
-            .endpoints
-            .entry(endpoint_name.clone())
-            .or_insert(endpoint::Inner {
-                name,
-                subject: subject.clone(),
+        self.stats.lock().unwrap().endpoints.insert(
+            requests.sid,
+            endpoint::Inner {
+                stats: endpoint::Stats {
+                    name,
+                    subject,
+                    queue_group: self.queue_group,
+                    ..Default::default()
+                },
+                handler_name,
                 metadata: self.metadata.unwrap_or_default(),
-                queue_group: self.queue_group.clone(),
-                ..Default::default()
-            });
-        self.subjects.lock().unwrap().push(subject.clone());
+            },
+        );
         Ok(Endpoint {
             requests,
             stats: self.stats.clone(),
             client: self.client.clone(),
-            endpoint: endpoint_name,
             shutdown: Some(shutdown_rx),
             shutdown_future: None,
         })
@@ -991,11 +985,10 @@ mod tests {
         let group = Group {
             prefix: "test.".to_string(),
             stats: Arc::new(Mutex::new(Endpoints {
-                endpoints: HashMap::new(),
+                endpoints: BTreeMap::new(),
             })),
             client,
             shutdown_tx: tokio::sync::broadcast::channel(1).0,
-            subjects: Arc::new(Mutex::new(vec![])),
             queue_group: "default".to_string(),
         };
 

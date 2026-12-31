@@ -14,9 +14,10 @@
 #[cfg(feature = "service")]
 mod service {
     use async_nats::client::PublishErrorKind;
-    use async_nats::service::{self, endpoint::Endpoint, Info, ServiceExt, Stats};
+    use async_nats::service::{self, endpoint::Endpoint, Info, Request, ServiceExt, Stats};
     use futures_util::StreamExt;
     use jsonschema::JSONSchema;
+    use serde::de::DeserializeOwned;
     use std::error::Error;
     use std::fmt::Display;
     use std::{collections::HashMap, str::from_utf8};
@@ -32,6 +33,35 @@ mod service {
             .await
             .unwrap();
         (server, client, service)
+    }
+
+    /// Sends a request to `endpoint` and reads it.
+    async fn next_request(
+        client: &async_nats::Client,
+        endpoint: &mut Endpoint,
+        subject: &'static str,
+    ) -> Request {
+        client
+            .publish_with_reply(subject, client.new_inbox(), "".into())
+            .await
+            .unwrap();
+        endpoint.next().await.unwrap()
+    }
+
+    /// The response to a discovery request.
+    async fn discover<T: DeserializeOwned>(client: &async_nats::Client, subject: &str) -> T {
+        let response = client
+            .request(subject.to_string(), "".into())
+            .await
+            .unwrap();
+        serde_json::from_slice(&response.payload).unwrap()
+    }
+
+    fn failed() -> service::error::Error {
+        service::error::Error {
+            code: 500,
+            status: "failed".to_string(),
+        }
     }
 
     fn assert_invalid_input(result: Result<Endpoint, async_nats::Error>, input: &str) {
@@ -113,7 +143,7 @@ mod service {
         ]);
         let endpoint_metadata = HashMap::from([("endpoint".to_string(), "endpoint".to_string())]);
 
-        client
+        let _endpoint = client
             .service_builder()
             .metadata(metadata.clone())
             .start("serviceA", "1.0.0")
@@ -465,6 +495,67 @@ mod service {
     }
 
     #[tokio::test]
+    async fn endpoints_with_same_name() {
+        let (_server, client, service) = orders().await;
+        let create = || service.endpoint_builder().name("create");
+        let mut orders = create().add("orders.create").await.unwrap();
+        let mut returns = create().add("returns.create").await.unwrap();
+        // Even the subject is the same, and each queue group gets every request.
+        let mut audit = create()
+            .queue_group("audit")
+            .add("returns.create")
+            .await
+            .unwrap();
+
+        for _ in 0..2 {
+            let request = next_request(&client, &mut orders, "orders.create").await;
+            request.respond(Ok("".into())).await.unwrap();
+        }
+        let request = next_request(&client, &mut returns, "returns.create").await;
+        request.respond(Err(failed())).await.unwrap();
+        let request = audit.next().await.unwrap();
+        request.respond(Ok("".into())).await.unwrap();
+
+        // Endpoints are listed in the order they were added.
+        let info: Info = discover(&client, "$SRV.INFO.orders").await;
+        let listed: Vec<_> = info
+            .endpoints
+            .iter()
+            .map(|endpoint| (endpoint.name.as_str(), endpoint.subject.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("create", "orders.create"),
+                ("create", "returns.create"),
+                ("create", "returns.create")
+            ]
+        );
+
+        let stats = service.stats().await;
+        let counted: Vec<_> = stats
+            .endpoints
+            .iter()
+            .map(|endpoint| {
+                (
+                    endpoint.queue_group.as_str(),
+                    endpoint.requests,
+                    endpoint.errors,
+                    endpoint.last_error.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            counted,
+            [
+                ("q", 2, 0, false),
+                ("q", 1, 1, true),
+                ("audit", 1, 0, false)
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn endpoint_name_validation() {
         let (_server, _client, service) = orders().await;
 
@@ -559,6 +650,80 @@ mod service {
         for subject in ["$SRVX.create", "$srv.create", "orders.$SRV", "*.PING", ">"] {
             let _ = service.endpoint(subject).await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn dropped_endpoint() {
+        let (_server, client, service) = orders().await;
+        let mut create = service.endpoint("create").await.unwrap();
+        let cancel = service.endpoint("cancel").await.unwrap();
+
+        let reply = client.new_inbox();
+        let mut responses = client.subscribe(reply.to_owned()).await.unwrap();
+        client
+            .publish_with_reply("create", reply, "".into())
+            .await
+            .unwrap();
+        let request = create.next().await.unwrap();
+        drop(create);
+
+        // The request can still be answered, and does not count for the other endpoint.
+        request.respond(Ok("created".into())).await.unwrap();
+        request.respond(Err(failed())).await.unwrap();
+        assert_eq!("created", responses.next().await.unwrap().payload);
+        assert!(responses.next().await.unwrap().headers.is_some());
+        let stats = service.stats().await;
+        assert_eq!(1, stats.endpoints.len());
+        assert_eq!("cancel", stats.endpoints[0].name);
+        assert_eq!(0, stats.endpoints[0].requests);
+        assert_eq!(0, stats.endpoints[0].errors);
+
+        // A panic in the task of an endpoint drops it too.
+        tokio::spawn(async move {
+            let _cancel = cancel;
+            panic!("expected");
+        })
+        .await
+        .unwrap_err();
+        let info: Info = discover(&client, "$SRV.INFO.orders").await;
+        assert!(info.endpoints.is_empty());
+        let stats: Stats = discover(&client, "$SRV.STATS.orders").await;
+        assert!(stats.endpoints.is_empty());
+
+        // Added again, an endpoint starts with new stats.
+        let _create = service.endpoint("create").await.unwrap();
+        assert_eq!(0, service.stats().await.endpoints[0].requests);
+    }
+
+    #[tokio::test]
+    async fn stopped_endpoint() {
+        let (_server, client, service) = orders().await;
+        let mut endpoint = service.endpoint("add").await.unwrap();
+
+        for _ in 0..3 {
+            client
+                .publish_with_reply("add", client.new_inbox(), "".into())
+                .await
+                .unwrap();
+        }
+        // Once this is answered, the endpoint has received the requests above.
+        client.request("$SRV.PING.orders", "".into()).await.unwrap();
+        endpoint.stop().await.unwrap();
+        while let Some(request) = endpoint.next().await {
+            request.respond(Ok("".into())).await.unwrap();
+        }
+
+        // The endpoint keeps its stats until it is dropped.
+        assert_eq!(3, service.stats().await.endpoints[0].requests);
+        // Added again before that, it is another endpoint with its own stats.
+        let mut again = service.endpoint("add").await.unwrap();
+        let request = next_request(&client, &mut again, "add").await;
+        request.respond(Ok("".into())).await.unwrap();
+        assert_eq!(2, service.stats().await.endpoints.len());
+        drop(endpoint);
+        let stats = service.stats().await;
+        assert_eq!(1, stats.endpoints.len());
+        assert_eq!(1, stats.endpoints[0].requests);
     }
 
     #[tokio::test]
@@ -775,7 +940,7 @@ mod service {
             metadata: HashMap::from([("key".to_string(), "value".to_string())]),
         };
 
-        service
+        let _endpoint = service
             .endpoint_builder()
             .name(&endpoint_info.name)
             .metadata(endpoint_info.metadata.clone())
@@ -847,7 +1012,7 @@ mod service {
             .unwrap();
         let _endpoint = service.endpoint("products").await.unwrap();
         let group = service.group("v1");
-        group.endpoint("productsv2").await.unwrap();
+        let _grouped = group.endpoint("productsv2").await.unwrap();
         let client = async_nats::connect(server.client_url()).await.unwrap();
 
         // test default service
@@ -858,7 +1023,7 @@ mod service {
             .unwrap();
         let _endpoint = service.endpoint("products").await.unwrap();
         let group = service.group("v1");
-        group.endpoint("productsv2").await.unwrap();
+        let _grouped = group.endpoint("productsv2").await.unwrap();
         validate(&client, "ping").await;
         validate(&client, "stats").await;
         validate(&client, "info").await;
