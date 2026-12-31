@@ -497,6 +497,72 @@ mod service {
     }
 
     #[tokio::test]
+    async fn requests_counted_once() {
+        let (_server, client, mut service) = orders().await;
+        let mut endpoint = service.endpoint("add").await.unwrap();
+
+        let ok = || Ok("".into());
+        let mut counted = Vec::new();
+        for responses in [
+            vec![],
+            vec![ok(), ok(), ok()],
+            vec![Err(failed()), Err(failed())],
+            vec![ok(), Err(failed())],
+        ] {
+            {
+                let request = next_request(&client, &mut endpoint, "add").await;
+                for response in responses {
+                    request.respond(response).await.unwrap();
+                }
+                // Moving the message out does not keep the request from being counted.
+                let _message = request.message;
+            }
+            let stats = &service.stats().await.endpoints[0];
+            counted.push((stats.requests, stats.errors));
+            service.reset().await;
+        }
+        assert_eq!(counted, [(1, 0), (1, 0), (1, 1), (1, 1)]);
+
+        // A panic drops the request.
+        let request = next_request(&client, &mut endpoint, "add").await;
+        tokio::spawn(async move {
+            let _request = request;
+            panic!("expected");
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(1, service.stats().await.endpoints[0].requests);
+    }
+
+    #[tokio::test]
+    async fn request_counted_at_first_response() {
+        let (_server, client, service) = orders().await;
+        let mut endpoint = service.endpoint("add").await.unwrap();
+
+        let request = next_request(&client, &mut endpoint, "add").await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        request.respond(Ok("".into())).await.unwrap();
+        let first = service.stats().await;
+        assert_eq!(1, first.endpoints[0].requests);
+        let processing_time = first.endpoints[0].processing_time;
+        assert!(processing_time >= Duration::from_millis(20));
+
+        // Neither another response nor the drop adds to the processing time.
+        request.respond(Ok("".into())).await.unwrap();
+        drop(request);
+        assert_eq!(
+            serde_json::to_value(first).unwrap(),
+            serde_json::to_value(service.stats().await).unwrap()
+        );
+
+        // The next request does.
+        drop(next_request(&client, &mut endpoint, "add").await);
+        let second = &service.stats().await.endpoints[0];
+        assert!(second.processing_time > processing_time);
+        assert_eq!(second.average_processing_time, second.processing_time / 2);
+    }
+
+    #[tokio::test]
     async fn endpoints_with_same_name() {
         let (_server, client, service) = orders().await;
         let create = || service.endpoint_builder().name("create");
