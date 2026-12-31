@@ -145,12 +145,13 @@ mod service {
         ]);
         let endpoint_metadata = HashMap::from([("endpoint".to_string(), "endpoint".to_string())]);
 
-        let _endpoint = client
+        let service = client
             .service_builder()
             .metadata(metadata.clone())
             .start("serviceA", "1.0.0")
             .await
-            .unwrap()
+            .unwrap();
+        let _endpoint = service
             .endpoint_builder()
             .name("name")
             .metadata(endpoint_metadata.clone())
@@ -189,7 +190,7 @@ mod service {
     async fn ping() {
         let server = nats_server::run_basic_server();
         let client = async_nats::connect(server.client_url()).await.unwrap();
-        client
+        let _service_a = client
             .add_service(async_nats::service::Config {
                 name: "serviceA".into(),
                 description: None,
@@ -201,7 +202,7 @@ mod service {
             .await
             .unwrap();
 
-        client
+        let _service_b = client
             .add_service(async_nats::service::Config {
                 name: "serviceB".into(),
                 description: None,
@@ -1347,10 +1348,12 @@ mod service {
             .unwrap();
 
         let mut endpoint = service.endpoint("products").await.unwrap();
+        let mut last = service.endpoint("last").await.unwrap();
 
         service.stop().await.unwrap();
         client.publish("products", "data".into()).await.unwrap();
         assert!(endpoint.next().await.is_none());
+        assert!(last.next().await.is_none());
     }
 
     #[tokio::test]
@@ -1418,6 +1421,71 @@ mod service {
 
         // a stopped service answers no discovery request
         let err = client.request("$SRV.PING", "".into()).await.unwrap_err();
+        assert_eq!(err.kind(), async_nats::RequestErrorKind::NoResponders);
+    }
+
+    #[tokio::test]
+    async fn drain() {
+        let (_server, client, service) = orders().await;
+
+        let endpoint = service.endpoint("products").await.unwrap();
+
+        for i in 0..10 {
+            client
+                .publish("products", i.to_string().into())
+                .await
+                .unwrap();
+        }
+        // the PING reply comes after the ten requests on the same connection, so the client
+        // holds all of them
+        client.request("$SRV.PING", "".into()).await.unwrap();
+
+        service.stop().await.unwrap();
+
+        // a draining service answers no discovery request, and its endpoint gets no new requests,
+        // although nobody reads it yet
+        for subject in ["$SRV.PING", "products"] {
+            let err = client.request(subject, "".into()).await.unwrap_err();
+            assert_eq!(err.kind(), async_nats::RequestErrorKind::NoResponders);
+        }
+
+        // every routed request stays readable, then the stream ends
+        let payloads: Vec<String> = endpoint
+            .map(|request| from_utf8(&request.message.payload).unwrap().to_string())
+            .collect()
+            .await;
+        let expected: Vec<String> = (0..10).map(|i| i.to_string()).collect();
+        assert_eq!(payloads, expected);
+    }
+
+    #[tokio::test]
+    async fn dropped_service() {
+        let (_server, client, service) = orders().await;
+        let group = service.group("v1");
+        let mut endpoint = service.endpoint("add").await.unwrap();
+
+        // The group keeps the service running.
+        drop(service);
+        client.flush().await.unwrap();
+        client.request("$SRV.PING.orders", "".into()).await.unwrap();
+
+        drop(group);
+        assert!(endpoint.next().await.is_none());
+        let err = client
+            .request("$SRV.PING.orders", "".into())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), async_nats::RequestErrorKind::NoResponders);
+    }
+
+    #[tokio::test]
+    async fn endpoint_added_after_stop() {
+        let (_server, client, service) = orders().await;
+        let group = service.group("v1");
+        service.stop().await.unwrap();
+
+        assert!(group.endpoint("add").await.is_err());
+        let err = client.request("v1.add", "".into()).await.unwrap_err();
         assert_eq!(err.kind(), async_nats::RequestErrorKind::NoResponders);
     }
 

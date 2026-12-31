@@ -14,7 +14,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    task::Poll,
+    task::{ready, Poll},
     time::Instant,
 };
 
@@ -24,7 +24,7 @@ use tracing::{debug, trace};
 
 use crate::{Client, Subscriber};
 
-use super::{error, Counter, Endpoints, Request, ShutdownReceiverFuture};
+use super::{error, Counter, Endpoints, Request};
 
 /// Stream of the [Requests][Request] to an endpoint of a [Service][super::Service].
 ///
@@ -35,8 +35,6 @@ pub struct Endpoint {
     pub(crate) requests: Subscriber,
     pub(crate) stats: Arc<Mutex<Endpoints>>,
     pub(crate) client: Client,
-    pub(crate) shutdown: Option<tokio::sync::broadcast::Receiver<()>>,
-    pub(crate) shutdown_future: Option<ShutdownReceiverFuture>,
 }
 
 impl Stream for Endpoint {
@@ -47,57 +45,21 @@ impl Stream for Endpoint {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
         trace!("polling for next request");
-        if let Some(mut receiver) = self.shutdown.take() {
-            // Need to initialize `shutdown_future` on first poll
-            self.shutdown_future = Some(Box::pin(async move { receiver.recv().await }));
-        }
-
-        if let Some(shutdown) = self.shutdown_future.as_mut() {
-            match shutdown.as_mut().poll(cx) {
-                Poll::Ready(_result) => {
-                    debug!("got stop broadcast");
-                    self.requests
-                        .sender
-                        .try_send(crate::Command::Unsubscribe {
-                            sid: self.requests.sid,
-                            max: None,
-                        })
-                        .ok();
-
-                    // Clear future, can't be resumed after completion
-                    self.shutdown_future = None;
-                }
-                Poll::Pending => {
-                    trace!("stop broadcast still pending");
-                }
-            }
-        }
-
-        trace!("checking for new messages");
-        match self.requests.poll_next_unpin(cx) {
-            Poll::Ready(message) => {
-                debug!("got next message");
-                match message {
-                    Some(message) => Poll::Ready(Some(Request {
-                        client: self.client.clone(),
-                        message,
-                        counter: Counter {
-                            issued: Instant::now(),
-                            endpoint: self.requests.sid,
-                            stats: self.stats.clone(),
-                            counted: false.into(),
-                            failed: false.into(),
-                        },
-                    })),
-                    None => Poll::Ready(None),
-                }
-            }
-
-            Poll::Pending => {
-                trace!("still pending for messages");
-                Poll::Pending
-            }
-        }
+        let Some(message) = ready!(self.requests.poll_next_unpin(cx)) else {
+            return Poll::Ready(None);
+        };
+        debug!("got next message");
+        Poll::Ready(Some(Request {
+            client: self.client.clone(),
+            message,
+            counter: Counter {
+                issued: Instant::now(),
+                endpoint: self.requests.sid,
+                stats: self.stats.clone(),
+                counted: false.into(),
+                failed: false.into(),
+            },
+        }))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -107,9 +69,18 @@ impl Stream for Endpoint {
 
 impl Endpoint {
     /// Stops the [Endpoint] and unsubscribes from the subject.
+    ///
+    /// The server routes no new requests to this endpoint. The requests it already routed stay
+    /// readable on this stream, which ends after the last of them. This function does not wait for
+    /// that: before closing the client or exiting the process, read the stream to its end, then
+    /// flush the client. To give up those requests instead, drop the [Endpoint], which unsubscribes
+    /// at once.
+    ///
+    /// Without a connection, the stream ends only once the client reconnects or gives up, so limit
+    /// the wait with a timeout.
     pub async fn stop(&mut self) -> Result<(), std::io::Error> {
         self.requests
-            .unsubscribe()
+            .drain()
             .await
             .map_err(|_| std::io::Error::other("failed to unsubscribe"))
     }

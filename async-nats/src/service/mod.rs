@@ -30,16 +30,21 @@ pub mod endpoint;
 use crate::datetime::{self, rfc3339, DateTime};
 use futures_util::{
     stream::{self, SelectAll},
-    Future, StreamExt,
+    Future, FutureExt, StreamExt,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
-use tokio::{sync::broadcast::Sender, task::JoinHandle};
+use tokio::{
+    runtime::Handle,
+    sync::mpsc::Sender,
+    task::{unconstrained, JoinHandle},
+};
 use tracing::{debug, error, warn};
 
 use crate::{
-    client::PublishErrorKind, Client, Error, HeaderMap, Message, PublishError, Subject, Subscriber,
+    client::PublishErrorKind, Client, Command, Error, HeaderMap, Message, PublishError, Subject,
+    Subscriber,
 };
 
 use self::endpoint::Endpoint;
@@ -63,6 +68,54 @@ static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9\-_]+$")
 #[derive(Debug)]
 pub(crate) struct Endpoints {
     pub(crate) endpoints: BTreeMap<u64, endpoint::Inner>,
+    /// Whether the service was stopped, so that no endpoint can be added anymore.
+    stopped: bool,
+}
+
+/// Stops the service, at the latest when it is dropped. Shared by the [Service] and every [Group]
+/// and [`EndpointBuilder`] made from it.
+#[derive(Debug)]
+struct Shutdown {
+    state: Arc<Mutex<Endpoints>>,
+    /// Ids of the subscriptions to discovery requests.
+    discovery: Vec<u64>,
+    sender: Sender<Command>,
+    runtime: Handle,
+}
+
+impl Shutdown {
+    /// Drains all subscriptions of the service. A task sends the commands that find the channel
+    /// full: a drop cannot wait for room, and a canceled [Service::stop] no longer does.
+    fn drain(&self) -> Option<JoinHandle<()>> {
+        // Discovery goes first, so that it is over once an endpoint ends.
+        let mut sids = self.discovery.clone();
+        {
+            let mut state = self.state.lock().unwrap();
+            state.stopped = true;
+            sids.extend(state.endpoints.keys());
+        }
+        let sender = self.sender.clone();
+        let mut send = Box::pin(async move {
+            for sid in sids {
+                // Fails only when the client is closed, which ended the subscription too.
+                sender.send(Command::Drain { sid: Some(sid) }).await.ok();
+            }
+        });
+        // Needs no task if there is room, since the runtime can be gone, or blocked by a caller that
+        // waits for this, such as a `Drop` that runs `Service::stop` to its end.
+        match unconstrained(&mut send).now_or_never() {
+            Some(()) => None,
+            None => Some(self.runtime.spawn(send)),
+        }
+    }
+}
+
+impl Drop for Shutdown {
+    fn drop(&mut self) {
+        if !self.state.lock().unwrap().stopped {
+            self.drain();
+        }
+    }
 }
 
 /// Response for `PING` requests.
@@ -338,14 +391,17 @@ impl ServiceExt for Client {
 /// # Ok(())
 /// # }
 /// ```
+///
+/// Dropping the [Service] and every [Group] and [`EndpointBuilder`] made from it stops the service
+/// in the background, in the same way as [Service::stop].
 #[derive(Debug)]
+#[must_use = "a service stops when it is dropped"]
 pub struct Service {
     /// The group without a prefix, which every other group and endpoint is made from.
     root: Group,
     stats_handler: Arc<Mutex<Option<StatsHandler>>>,
     info: Info,
     started: DateTime,
-    handle: JoinHandle<Result<(), Error>>,
 }
 
 impl Service {
@@ -366,6 +422,7 @@ impl Service {
         }
         let endpoints_state = Arc::new(Mutex::new(Endpoints {
             endpoints: BTreeMap::new(),
+            stopped: false,
         }));
         let stats_handler = Arc::new(Mutex::new(config.stats_handler));
 
@@ -384,8 +441,6 @@ impl Service {
             endpoints: Vec::new(),
         };
 
-        let (shutdown_tx, _) = tokio::sync::broadcast::channel(1);
-
         // create subscriptions for all verbs.
         let mut pings =
             verb_subscription(client.clone(), Verb::Ping, config.name.clone(), id.clone()).await?;
@@ -394,8 +449,19 @@ impl Service {
         let mut stats =
             verb_subscription(client.clone(), Verb::Stats, config.name.clone(), id.clone()).await?;
 
-        // Start a task for handling verbs subscriptions.
-        let handle = tokio::task::spawn({
+        let shutdown = Arc::new(Shutdown {
+            state: endpoints_state.clone(),
+            discovery: [&pings, &infos, &stats]
+                .into_iter()
+                .flat_map(|verb| verb.get_ref().iter())
+                .map(|subscriber| subscriber.sid)
+                .collect(),
+            sender: client.sender.clone(),
+            runtime: Handle::current(),
+        });
+
+        // Start a task for handling verbs subscriptions. It ends with them.
+        tokio::task::spawn({
             let info = info.clone();
             let endpoints_state = endpoints_state.clone();
             let stats_handler = stats_handler.clone();
@@ -427,38 +493,58 @@ impl Service {
                         else => break,
                     }
                 }
-                Ok(())
+                Ok::<(), Error>(())
             }
         });
         Ok(Service {
             root: Group {
                 prefix: String::new(),
-                stats: endpoints_state,
                 client,
-                shutdown_tx,
+                shutdown,
                 queue_group: Some(queue_group),
             },
             stats_handler,
             info,
             started,
-            handle,
         })
     }
     /// Stops this instance of the [Service].
     /// If there are more instances of [Services][Service] with the same name, the [Service] will
     /// be scaled down by one instance. If it was the only running instance, it will effectively
     /// remove the service entirely.
+    ///
+    /// Each [Endpoint] is stopped as [`Endpoint::stop`] does. The service has stopped once all of
+    /// their streams have ended, which this function does not wait for.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), async_nats::Error> {
+    /// use async_nats::service::ServiceExt;
+    /// use futures_util::StreamExt;
+    /// let client = async_nats::connect("demo.nats.io").await?;
+    /// let service = client.service_builder().start("generator", "1.0.0").await?;
+    /// let mut endpoint = service.endpoint("get").await?;
+    ///
+    /// service.stop().await?;
+    /// while let Some(request) = endpoint.next().await {
+    ///     request.respond(Ok("hello".into())).await?;
+    /// }
+    /// client.flush().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn stop(self) -> Result<(), Error> {
-        // Sending fails when no endpoint is listening, which leaves nothing to
-        // notify; the verb handler is stopped either way.
-        let _ = self.root.shutdown_tx.send(());
-        self.handle.abort();
+        if let Some(rest) = self.root.shutdown.drain() {
+            rest.await?;
+        }
         Ok(())
     }
 
     /// Resets [Stats] of the [Service] instance.
     pub async fn reset(&mut self) {
-        let mut state = self.root.stats.lock().unwrap();
+        let mut state = self.root.shutdown.state.lock().unwrap();
         for endpoint::Inner { stats, .. } in state.endpoints.values_mut() {
             stats.errors = 0;
             stats.processing_time = Duration::default();
@@ -474,14 +560,14 @@ impl Service {
         stats_with_endpoints(
             &self.info,
             self.started,
-            &self.root.stats,
+            &self.root.shutdown.state,
             &self.stats_handler,
         )
     }
 
     /// Returns [Info] for this service instance.
     pub async fn info(&self) -> Info {
-        info_with_endpoints(&self.info, &self.root.stats)
+        info_with_endpoints(&self.info, &self.root.shutdown.state)
     }
 
     /// Creates a group for endpoints under common prefix.
@@ -577,9 +663,8 @@ impl Service {
 pub struct Group {
     /// Ends with a dot, unless it is empty.
     prefix: String,
-    stats: Arc<Mutex<Endpoints>>,
     client: Client,
-    shutdown_tx: Sender<()>,
+    shutdown: Arc<Shutdown>,
     queue_group: Option<String>,
 }
 
@@ -609,9 +694,8 @@ impl Group {
         }
         Group {
             prefix: self.prefix.clone() + &prefix,
-            stats: self.stats.clone(),
             client: self.client.clone(),
-            shutdown_tx: self.shutdown_tx.clone(),
+            shutdown: self.shutdown.clone(),
             queue_group: self.queue_group.clone(),
         }
     }
@@ -706,8 +790,7 @@ impl Group {
     pub fn endpoint_builder(&self) -> EndpointBuilder {
         EndpointBuilder {
             client: self.client.clone(),
-            stats: self.stats.clone(),
-            shutdown_tx: self.shutdown_tx.clone(),
+            shutdown: self.shutdown.clone(),
             name: None,
             metadata: None,
             queue_group: self.queue_group.clone(),
@@ -804,10 +887,6 @@ fn stats_with_endpoints(
         endpoints,
     }
 }
-
-type ShutdownReceiverFuture = Pin<
-    Box<dyn Future<Output = Result<(), tokio::sync::broadcast::error::RecvError>> + Send + Sync>,
->;
 
 /// Request returned by [Service] [Stream][futures_util::Stream].
 ///
@@ -996,8 +1075,7 @@ impl Request {
 #[derive(Debug)]
 pub struct EndpointBuilder {
     client: Client,
-    stats: Arc<Mutex<Endpoints>>,
-    shutdown_tx: Sender<()>,
+    shutdown: Arc<Shutdown>,
     name: Option<String>,
     metadata: Option<HashMap<String, String>>,
     queue_group: Option<String>,
@@ -1036,6 +1114,7 @@ impl EndpointBuilder {
     /// Returns an error if the subject, with the prefix of the group, has a `>` token that is not
     /// its last one, or if its first token is `$SRV`, which is reserved for discovery requests.
     /// A subject such as `>`, which matches those requests, is accepted and gets them too.
+    /// Adding an endpoint to a stopped service returns an error as well.
     pub async fn add<S: ToString>(self, subject: S) -> Result<Endpoint, Error> {
         if self.name.as_ref().is_some_and(|name| !NAME.is_match(name)) {
             return Err(Box::new(std::io::Error::new(
@@ -1074,9 +1153,12 @@ impl EndpointBuilder {
         };
         debug!("created service for endpoint {subject}");
 
-        let shutdown_rx = self.shutdown_tx.subscribe();
-
-        self.stats.lock().unwrap().endpoints.insert(
+        let mut state = self.shutdown.state.lock().unwrap();
+        // Checked only now, since the service can be stopped while the endpoint subscribes.
+        if state.stopped {
+            return Err(Box::new(std::io::Error::other("the service is stopped")));
+        }
+        state.endpoints.insert(
             requests.sid,
             endpoint::Inner {
                 stats: endpoint::Stats {
@@ -1089,12 +1171,11 @@ impl EndpointBuilder {
                 metadata: self.metadata.unwrap_or_default(),
             },
         );
+        drop(state);
         Ok(Endpoint {
             requests,
-            stats: self.stats.clone(),
+            stats: self.shutdown.state.clone(),
             client: self.client.clone(),
-            shutdown: Some(shutdown_rx),
-            shutdown_future: None,
         })
     }
 }
@@ -1111,20 +1192,157 @@ impl std::fmt::Debug for StatsHandler {
 mod tests {
     use super::*;
 
+    use std::sync::atomic::AtomicUsize;
+
+    use tokio::{
+        sync::{mpsc, watch},
+        time::timeout,
+    };
+
+    use crate::{client::Statistics, connection::State};
+
+    /// Starts a [Service] with one [Endpoint] and no connection behind it, over a command channel
+    /// that holds 16 commands. It returns both, the receiver of the commands they send to the
+    /// client, and the senders of the messages to their subscriptions.
+    async fn service() -> (
+        Service,
+        Endpoint,
+        mpsc::Receiver<Command>,
+        Vec<Sender<Message>>,
+    ) {
+        let (command_tx, mut command_rx) = mpsc::channel(16);
+        let client = Client::new(
+            watch::channel(None).1,
+            watch::channel(State::Connected).1,
+            command_tx,
+            8,
+            "_INBOX".to_string(),
+            None,
+            Arc::new(AtomicUsize::new(1024)),
+            Arc::new(Statistics::default()),
+            false,
+        );
+        let service = client
+            .service_builder()
+            .start("service", "1.0.0")
+            .await
+            .unwrap();
+        let endpoint = service.endpoint("products").await.unwrap();
+        let mut subscriptions = Vec::new();
+        while let Ok(Command::Subscribe { sender, .. }) = command_rx.try_recv() {
+            subscriptions.push(sender);
+        }
+        (service, endpoint, command_rx, subscriptions)
+    }
+
+    /// `Endpoint::stop` drains the subscription instead of unsubscribing it.
+    #[tokio::test]
+    async fn endpoint_stop_drains_subscription() {
+        let (_service, mut endpoint, mut commands, _subscriptions) = service().await;
+
+        endpoint.stop().await.unwrap();
+
+        let sid = endpoint.requests.sid;
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Drain { sid: Some(drained) }) if drained == sid
+        ));
+    }
+
+    /// `Service::stop` waits for no task while the command channel has room, so a caller can block
+    /// the runtime until it returns.
+    #[tokio::test]
+    async fn service_stop_needs_no_task() {
+        let (service, _endpoint, mut commands, subscriptions) = service().await;
+
+        assert!(service.stop().now_or_never().is_some());
+
+        for _ in subscriptions {
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(Command::Drain { sid: Some(_) })
+            ));
+        }
+    }
+
+    /// The drain commands of `Service::stop` wait for room in a full command channel, and are not
+    /// lost when it is canceled.
+    #[tokio::test]
+    async fn service_drain_waits_for_command_capacity() {
+        let (service, mut endpoint, mut commands, subscriptions) = service().await;
+        let _group = service.group("v1");
+        while endpoint.client.sender.try_send(Command::Reconnect).is_ok() {}
+
+        // The canceled stop of the endpoint does not keep that of the service from draining it.
+        assert!(endpoint.stop().now_or_never().is_none());
+        assert!(service.stop().now_or_never().is_none());
+
+        // The commands arrive without a poll of the endpoint.
+        let mut drained = Vec::new();
+        while drained.len() < subscriptions.len() {
+            let command = timeout(Duration::from_secs(5), commands.recv())
+                .await
+                .expect("a drain command did not reach the client");
+            match command.unwrap() {
+                Command::Reconnect => {}
+                Command::Drain { sid: Some(sid) } => drained.push(sid),
+                command => panic!("unexpected {command:?}"),
+            }
+        }
+        // Discovery has ended once the endpoint does.
+        assert_eq!(drained.last(), Some(&endpoint.requests.sid));
+    }
+
+    /// Neither are those of a dropped service, even outside of a runtime.
+    #[tokio::test]
+    async fn dropped_service_waits_for_command_capacity() {
+        let (service, endpoint, mut commands, subscriptions) = service().await;
+        while endpoint.client.sender.try_send(Command::Reconnect).is_ok() {}
+        std::thread::spawn(|| drop(service)).join().unwrap();
+
+        let mut drained = 0;
+        while drained < subscriptions.len() {
+            let command = timeout(Duration::from_secs(5), commands.recv())
+                .await
+                .expect("a drain command did not reach the client");
+            drained += usize::from(matches!(command, Some(Command::Drain { sid: Some(_) })));
+        }
+    }
+
+    /// An endpoint that still subscribes when the service is stopped is refused.
+    #[tokio::test]
+    async fn stop_while_endpoint_subscribes() {
+        let (service, endpoint, mut commands, _subscriptions) = service().await;
+        let group = service.group("v1");
+        while endpoint.client.sender.try_send(Command::Reconnect).is_ok() {}
+
+        let mut added = Box::pin(group.endpoint("add"));
+        assert!((&mut added).now_or_never().is_none());
+        assert!(service.stop().now_or_never().is_none());
+
+        tokio::spawn(async move { while commands.recv().await.is_some() {} });
+        assert!(added.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn stop_with_closed_client() {
+        let (service, endpoint, commands, subscriptions) = service().await;
+        drop((endpoint, commands, subscriptions));
+
+        service.stop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_group_with_queue_group() {
         let server = nats_server::run_basic_server();
         let client = crate::connect(server.client_url()).await.unwrap();
 
-        let group = Group {
-            prefix: "test.".to_string(),
-            stats: Arc::new(Mutex::new(Endpoints {
-                endpoints: BTreeMap::new(),
-            })),
-            client,
-            shutdown_tx: tokio::sync::broadcast::channel(1).0,
-            queue_group: Some("default".to_string()),
-        };
+        let service = client
+            .service_builder()
+            .start("test-service", "1.0.0")
+            .await
+            .unwrap();
+        let group = service.group("test");
 
         let new_group = group.group_with_queue_group("v1", "custom_queue");
 
