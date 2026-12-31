@@ -323,14 +323,11 @@ impl ServiceExt for Client {
 /// ```
 #[derive(Debug)]
 pub struct Service {
-    endpoints_state: Arc<Mutex<Endpoints>>,
+    /// The group without a prefix, which every other group and endpoint is made from.
+    root: Group,
     info: Info,
     started: DateTime,
-    client: Client,
     handle: JoinHandle<Result<(), Error>>,
-    shutdown_tx: Sender<()>,
-    subjects: Arc<Mutex<Vec<String>>>,
-    queue_group: String,
 }
 
 impl Service {
@@ -358,7 +355,6 @@ impl Service {
             .unwrap_or(DEFAULT_QUEUE_GROUP.to_string());
         let id = crate::id_generator::next();
         let started = datetime::now();
-        let subjects = Arc::new(Mutex::new(Vec::new()));
         let info = Info {
             kind: "io.nats.micro.v1.info_response".to_string(),
             name: config.name.clone(),
@@ -425,14 +421,17 @@ impl Service {
             }
         });
         Ok(Service {
-            endpoints_state,
+            root: Group {
+                prefix: String::new(),
+                stats: endpoints_state,
+                client,
+                shutdown_tx,
+                subjects: Arc::new(Mutex::new(Vec::new())),
+                queue_group,
+            },
             info,
             started,
-            client,
             handle,
-            shutdown_tx,
-            subjects,
-            queue_group,
         })
     }
     /// Stops this instance of the [Service].
@@ -442,14 +441,14 @@ impl Service {
     pub async fn stop(self) -> Result<(), Error> {
         // Sending fails when no endpoint is listening, which leaves nothing to
         // notify; the verb handler is stopped either way.
-        let _ = self.shutdown_tx.send(());
+        let _ = self.root.shutdown_tx.send(());
         self.handle.abort();
         Ok(())
     }
 
     /// Resets [Stats] of the [Service] instance.
     pub async fn reset(&mut self) {
-        for value in self.endpoints_state.lock().unwrap().endpoints.values_mut() {
+        for value in self.root.stats.lock().unwrap().endpoints.values_mut() {
             value.errors = 0;
             value.processing_time = Duration::default();
             value.requests = 0;
@@ -460,12 +459,12 @@ impl Service {
 
     /// Returns [Stats] for this service instance, as a `STATS` request would.
     pub async fn stats(&self) -> Stats {
-        stats_with_endpoints(&self.info, self.started, &self.endpoints_state)
+        stats_with_endpoints(&self.info, self.started, &self.root.stats)
     }
 
     /// Returns [Info] for this service instance.
     pub async fn info(&self) -> Info {
-        info_with_endpoints(&self.info, &self.endpoints_state)
+        info_with_endpoints(&self.info, &self.root.stats)
     }
 
     /// Creates a group for endpoints under common prefix.
@@ -485,7 +484,7 @@ impl Service {
     /// # }
     /// ```
     pub fn group<S: ToString>(&self, prefix: S) -> Group {
-        self.group_with_queue_group(prefix, self.queue_group.clone())
+        self.root.group(prefix)
     }
 
     /// Creates a group for endpoints under common prefix with custom queue group.
@@ -509,14 +508,7 @@ impl Service {
         prefix: S,
         queue_group: Z,
     ) -> Group {
-        Group {
-            subjects: self.subjects.clone(),
-            prefix: prefix.to_string(),
-            stats: self.endpoints_state.clone(),
-            client: self.client.clone(),
-            shutdown_tx: self.shutdown_tx.clone(),
-            queue_group: queue_group.to_string(),
-        }
+        self.root.group_with_queue_group(prefix, queue_group)
     }
 
     /// Builder for customized [Endpoint] creation.
@@ -539,13 +531,7 @@ impl Service {
     /// # }
     /// ```
     pub fn endpoint_builder(&self) -> EndpointBuilder {
-        EndpointBuilder::new(
-            self.client.clone(),
-            self.endpoints_state.clone(),
-            self.shutdown_tx.clone(),
-            self.subjects.clone(),
-            self.queue_group.clone(),
-        )
+        self.root.endpoint_builder()
     }
 
     /// Adds a new endpoint to the [Service].
@@ -564,19 +550,13 @@ impl Service {
     /// # }
     /// ```
     pub async fn endpoint<S: ToString>(&self, subject: S) -> Result<Endpoint, Error> {
-        EndpointBuilder::new(
-            self.client.clone(),
-            self.endpoints_state.clone(),
-            self.shutdown_tx.clone(),
-            self.subjects.clone(),
-            self.queue_group.clone(),
-        )
-        .add(subject)
-        .await
+        self.root.endpoint(subject).await
     }
 }
 
+#[derive(Debug)]
 pub struct Group {
+    /// Ends with a dot, unless it is empty.
     prefix: String,
     stats: Arc<Mutex<Endpoints>>,
     client: Client,
@@ -603,7 +583,19 @@ impl Group {
     /// # }
     /// ```
     pub fn group<S: ToString>(&self, prefix: S) -> Group {
-        self.group_with_queue_group(prefix, self.queue_group.clone())
+        let mut prefix = prefix.to_string();
+        // An empty group name adds no prefix.
+        if !prefix.is_empty() {
+            prefix.push('.');
+        }
+        Group {
+            prefix: self.prefix.clone() + &prefix,
+            stats: self.stats.clone(),
+            client: self.client.clone(),
+            shutdown_tx: self.shutdown_tx.clone(),
+            subjects: self.subjects.clone(),
+            queue_group: self.queue_group.clone(),
+        }
     }
 
     /// Creates a group for [Endpoints][Endpoint] under common prefix with custom queue group.
@@ -628,12 +620,8 @@ impl Group {
         queue_group: Z,
     ) -> Group {
         Group {
-            prefix: format!("{}.{}", self.prefix, prefix.to_string()),
-            stats: self.stats.clone(),
-            client: self.client.clone(),
-            shutdown_tx: self.shutdown_tx.clone(),
-            subjects: self.subjects.clone(),
             queue_group: queue_group.to_string(),
+            ..self.group(prefix)
         }
     }
 
@@ -675,15 +663,16 @@ impl Group {
     /// # }
     /// ```
     pub fn endpoint_builder(&self) -> EndpointBuilder {
-        let mut endpoint = EndpointBuilder::new(
-            self.client.clone(),
-            self.stats.clone(),
-            self.shutdown_tx.clone(),
-            self.subjects.clone(),
-            self.queue_group.clone(),
-        );
-        endpoint.prefix = Some(self.prefix.clone());
-        endpoint
+        EndpointBuilder {
+            client: self.client.clone(),
+            stats: self.stats.clone(),
+            shutdown_tx: self.shutdown_tx.clone(),
+            name: None,
+            metadata: None,
+            subjects: self.subjects.clone(),
+            queue_group: self.queue_group.clone(),
+            prefix: self.prefix.clone(),
+        }
     }
 }
 
@@ -872,29 +861,10 @@ pub struct EndpointBuilder {
     metadata: Option<HashMap<String, String>>,
     subjects: Arc<Mutex<Vec<String>>>,
     queue_group: String,
-    prefix: Option<String>,
+    prefix: String,
 }
 
 impl EndpointBuilder {
-    fn new(
-        client: Client,
-        stats: Arc<Mutex<Endpoints>>,
-        shutdown_tx: Sender<()>,
-        subjects: Arc<Mutex<Vec<String>>>,
-        queue_group: String,
-    ) -> EndpointBuilder {
-        EndpointBuilder {
-            client,
-            stats,
-            subjects,
-            shutdown_tx,
-            name: None,
-            metadata: None,
-            queue_group,
-            prefix: None,
-        }
-    }
-
     /// Name of the [Endpoint]. By default, the subject of the endpoint is used.
     pub fn name<S: ToString>(mut self, name: S) -> EndpointBuilder {
         self.name = Some(name.to_string());
@@ -915,10 +885,7 @@ impl EndpointBuilder {
 
     /// Finalizes the builder and adds the [Endpoint].
     pub async fn add<S: ToString>(self, subject: S) -> Result<Endpoint, Error> {
-        let mut subject = subject.to_string();
-        if let Some(prefix) = self.prefix {
-            subject = format!("{prefix}.{subject}");
-        }
+        let subject = self.prefix + &subject.to_string();
         let endpoint_name = self.name.clone().unwrap_or_else(|| subject.clone());
         let name = self
             .name
@@ -973,7 +940,7 @@ mod tests {
         let client = crate::connect(server.client_url()).await.unwrap();
 
         let group = Group {
-            prefix: "test".to_string(),
+            prefix: "test.".to_string(),
             stats: Arc::new(Mutex::new(Endpoints {
                 endpoints: HashMap::new(),
             })),
@@ -985,7 +952,7 @@ mod tests {
 
         let new_group = group.group_with_queue_group("v1", "custom_queue");
 
-        assert_eq!(new_group.prefix, "test.v1");
+        assert_eq!(new_group.prefix, "test.v1.");
         assert_eq!(new_group.queue_group, "custom_queue");
     }
 
