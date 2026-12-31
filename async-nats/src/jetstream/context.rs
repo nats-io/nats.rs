@@ -343,12 +343,30 @@ where
 
     /// Build the [Context] with the given settings.
     pub fn build(self, client: Client) -> Context {
+        self.build_inner(client, true)
+    }
+
+    /// Build without an implicit acknowledgement task.
+    ///
+    /// The owner must observe every publish acknowledgement itself. Dropping a PublishAckFuture
+    /// in this mode loses its original receiver instead of handing it to a background timeout
+    /// worker; it is not evidence that the publish failed or settled. This mode also suits callers
+    /// that use their own retained raw request/acknowledgement path rather than Context::publish.
+    pub fn build_without_background_acker(self, client: Client) -> Context {
+        self.build_inner(client, false)
+    }
+
+    fn build_inner(self, client: Client, background_acker: bool) -> Context {
         let (tx, rx) = tokio::sync::mpsc::channel::<(
             oneshot::Receiver<Message>,
             OwnedSemaphorePermit,
         )>(self.semaphore_capacity);
-        let stream = ReceiverStream::new(rx);
-        spawn_acker(stream, self.ack_timeout, self.concurrency_limit);
+        if background_acker {
+            let stream = ReceiverStream::new(rx);
+            spawn_acker(stream, self.ack_timeout, self.concurrency_limit);
+        } else {
+            drop(rx);
+        }
         Context {
             client,
             prefix: self.prefix,
@@ -2670,4 +2688,48 @@ fn kv_to_stream_config(
         subject_delete_marker_ttl,
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod owned_acker_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn explicit_ack_context_observes_a_real_publish_without_a_background_receiver() {
+        let server = nats_server::run_server("tests/configs/jetstream.conf");
+        let (client, mut tasks) =
+            crate::connect_with_options_owned(server.client_url(), crate::ConnectOptions::new())
+                .await
+                .unwrap();
+        let context = ContextBuilder::new().build_without_background_acker(client.clone());
+        assert!(
+            context.ack_sender.is_closed(),
+            "no hidden acknowledgement receiver owns work"
+        );
+        context
+            .get_or_create_stream(crate::jetstream::stream::Config {
+                name: "OWNED_ACK".into(),
+                subjects: vec!["owned.ack".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let original = context
+            .publish("owned.ack", "actual payload".into())
+            .await
+            .unwrap();
+        let ack = original.await.unwrap();
+        assert_eq!(ack.stream, "OWNED_ACK");
+        assert_eq!(ack.sequence, 1);
+        drop(context);
+        client.drain().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), &mut tasks.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), &mut tasks.events)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }
