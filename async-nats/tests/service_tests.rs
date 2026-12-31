@@ -510,6 +510,58 @@ mod service {
     }
 
     #[tokio::test]
+    async fn subject_wildcards() {
+        let (_server, _client, service) = orders().await;
+
+        // `>` is only valid as the last token of the whole subject.
+        for (group, subject) in [
+            (service.group(">"), "create"),
+            (service.group("orders.>"), "create"),
+            (service.group("orders.>.eu"), "create"),
+            (service.group("orders").group(">"), "create"),
+            (service.group("orders.>"), ">"),
+            (service.group("orders"), ">.create"),
+            (service.group(""), "orders.>.create"),
+        ] {
+            assert_invalid_input(group.endpoint(subject).await, subject);
+        }
+        assert!(service.endpoint(">.create").await.is_err());
+        assert!(service.info().await.endpoints.is_empty());
+
+        let _any = service.group("orders.*").endpoint("create").await.unwrap();
+        let _rest = service.group("returns").endpoint(">").await.unwrap();
+
+        let mut subjects: Vec<String> = service
+            .info()
+            .await
+            .endpoints
+            .into_iter()
+            .map(|endpoint| endpoint.subject)
+            .collect();
+        subjects.sort();
+        assert_eq!(subjects, ["orders.*.create", "returns.>"]);
+    }
+
+    #[tokio::test]
+    async fn reserved_subjects() {
+        let (_server, _client, service) = orders().await;
+
+        for (endpoint, subject) in [
+            (service.endpoint_builder(), "$SRV"),
+            (service.endpoint_builder(), "$SRV.PING.orders"),
+            (service.endpoint_builder(), "$SRV.>"),
+            (service.group("$SRV").endpoint_builder(), "create"),
+            (service.group("$SRV").group("PING").endpoint_builder(), "*"),
+        ] {
+            assert_invalid_input(endpoint.add(subject).await, subject);
+        }
+
+        for subject in ["$SRVX.create", "$srv.create", "orders.$SRV", "*.PING", ">"] {
+            let _ = service.endpoint(subject).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn respond_error_with_line_breaks() {
         let server = nats_server::run_basic_server();
         let client = async_nats::connect(server.client_url()).await.unwrap();

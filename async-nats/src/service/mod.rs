@@ -468,6 +468,7 @@ impl Service {
     }
 
     /// Creates a group for endpoints under common prefix.
+    /// The prefix cannot have a `>` token. Adding an endpoint to such a group returns an error.
     ///
     /// # Examples
     ///
@@ -488,6 +489,7 @@ impl Service {
     }
 
     /// Creates a group for endpoints under common prefix with custom queue group.
+    /// The prefix cannot have a `>` token. Adding an endpoint to such a group returns an error.
     ///
     /// # Examples
     ///
@@ -567,6 +569,7 @@ pub struct Group {
 
 impl Group {
     /// Creates a group for [Endpoints][Endpoint] under common prefix.
+    /// The prefix cannot have a `>` token. Adding an endpoint to such a group returns an error.
     ///
     /// # Examples
     ///
@@ -599,6 +602,7 @@ impl Group {
     }
 
     /// Creates a group for [Endpoints][Endpoint] under common prefix with custom queue group.
+    /// The prefix cannot have a `>` token. Adding an endpoint to such a group returns an error.
     ///
     /// # Examples
     ///
@@ -887,6 +891,9 @@ impl EndpointBuilder {
     }
 
     /// Finalizes the builder and adds the [Endpoint].
+    /// Returns an error if the subject, with the prefix of the group, has a `>` token that is not
+    /// its last one, or if its first token is `$SRV`, which is reserved for discovery requests.
+    /// A subject such as `>`, which matches those requests, is accepted and gets them too.
     pub async fn add<S: ToString>(self, subject: S) -> Result<Endpoint, Error> {
         if self.name.as_ref().is_some_and(|name| !NAME.is_match(name)) {
             return Err(Box::new(std::io::Error::new(
@@ -895,6 +902,19 @@ impl EndpointBuilder {
             )));
         }
         let subject = self.prefix + &subject.to_string();
+        // The server refuses such a subscription only after `queue_subscribe` returned.
+        if subject.rsplit('.').skip(1).any(|token| token == ">") {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "endpoint subject can only have the > wildcard as its last token",
+            )));
+        }
+        if subject.split('.').next() == Some(SERVICE_API_PREFIX) {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "endpoint subject cannot have $SRV as its first token, it is reserved for discovery",
+            )));
+        }
         let endpoint_name = self.name.unwrap_or_else(|| subject.clone());
         // Changes only a name taken from the subject. Tools that validate the responses would ignore
         // the whole service if one was invalid.
