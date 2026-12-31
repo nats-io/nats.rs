@@ -834,6 +834,51 @@ mod service {
     }
 
     #[tokio::test]
+    async fn respond_error() {
+        let (_server, client, service) = orders().await;
+        let mut endpoint = service.endpoint("create").await.unwrap();
+        let reply = client.new_inbox();
+        let mut responses = client.subscribe(reply.to_owned()).await.unwrap();
+        client
+            .publish_with_reply("create", reply, "".into())
+            .await
+            .unwrap();
+
+        let error = service::error::Error {
+            code: 400,
+            status: "invalid order".to_string(),
+        };
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert("X-Field", "amount");
+        headers.insert(service::NATS_SERVICE_ERROR, "replaced");
+        headers.insert(service::NATS_SERVICE_ERROR_CODE, "999");
+
+        let request = endpoint.next().await.unwrap();
+        request
+            .respond_error(error.clone(), "amount is missing".into(), headers)
+            .await
+            .unwrap();
+        let stats = service.stats().await.endpoints.remove(0);
+        assert_eq!((1, 1), (stats.requests, stats.errors));
+        assert_eq!(Some(error.clone()), stats.last_error);
+
+        let response = responses.next().await.unwrap();
+        assert_eq!("amount is missing", response.payload);
+        let mut expected = async_nats::HeaderMap::new();
+        expected.insert("X-Field", "amount");
+        expected.insert(service::NATS_SERVICE_ERROR, "invalid order");
+        expected.insert(service::NATS_SERVICE_ERROR_CODE, "400");
+        assert_eq!(Some(expected), response.headers);
+
+        // Another error response, of either kind, is not another error, but the last one.
+        request.respond(Err(failed())).await.unwrap();
+        request.respond(Ok("".into())).await.unwrap();
+        let stats = service.stats().await.endpoints.remove(0);
+        assert_eq!((1, Some(failed())), (stats.errors, stats.last_error));
+        assert!(responses.next().await.unwrap().payload.is_empty());
+    }
+
+    #[tokio::test]
     async fn custom_queue_groups() {
         let server = nats_server::run_basic_server();
         let client = async_nats::connect(server.client_url()).await.unwrap();

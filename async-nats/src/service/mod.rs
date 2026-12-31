@@ -920,7 +920,57 @@ impl Request {
     pub async fn respond_with_headers(
         &self,
         response: Result<Bytes, error::Error>,
+        headers: HeaderMap,
+    ) -> Result<(), PublishError> {
+        match response {
+            Ok(payload) => self.send(None, payload, headers).await,
+            Err(error) => self.respond_error(error, Bytes::new(), headers).await,
+        }
+    }
+
+    /// Sends error response for the request with a body and headers.
+    ///
+    /// As in [`Request::respond_with_headers`], the error headers are always set from `error`.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), async_nats::Error> {
+    /// use async_nats::service::{error::Error, ServiceExt};
+    /// use async_nats::HeaderMap;
+    /// use futures_util::StreamExt;
+    /// # let client = async_nats::connect("demo.nats.io").await?;
+    /// # let mut service = client
+    /// #    .service_builder().start("serviceA", "1.0.0").await?;
+    /// let mut endpoint = service.endpoint("endpoint").await?;
+    /// let request = endpoint.next().await.unwrap();
+    /// let error = Error {
+    ///     code: 400,
+    ///     status: "invalid order".to_string(),
+    /// };
+    /// request
+    ///     .respond_error(error, "amount is missing".into(), HeaderMap::new())
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn respond_error(
+        &self,
+        error: error::Error,
+        payload: Bytes,
         mut headers: HeaderMap,
+    ) -> Result<(), PublishError> {
+        headers.insert(NATS_SERVICE_ERROR, error.status.as_str());
+        headers.insert(NATS_SERVICE_ERROR_CODE, error.code.to_string().as_str());
+        self.send(Some(error), payload, headers).await
+    }
+
+    async fn send(
+        &self,
+        error: Option<error::Error>,
+        payload: Bytes,
+        headers: HeaderMap,
     ) -> Result<(), PublishError> {
         let reply = match self.message.reply.clone() {
             None => {
@@ -931,24 +981,12 @@ impl Request {
             }
             Some(subject) => subject,
         };
-        let error = response.as_ref().err().cloned();
-        let result = match response {
-            Ok(payload) => {
-                if headers.is_empty() {
-                    self.client.publish(reply, payload).await
-                } else {
-                    self.client
-                        .publish_with_headers(reply, headers, payload)
-                        .await
-                }
-            }
-            Err(err) => {
-                headers.insert(NATS_SERVICE_ERROR, err.status.as_str());
-                headers.insert(NATS_SERVICE_ERROR_CODE, err.code.to_string().as_str());
-                self.client
-                    .publish_with_headers(reply, headers, "".into())
-                    .await
-            }
+        let result = if headers.is_empty() {
+            self.client.publish(reply, payload).await
+        } else {
+            self.client
+                .publish_with_headers(reply, headers, payload)
+                .await
         };
         self.counter.count(error);
         result
