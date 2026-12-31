@@ -32,10 +32,10 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 use tokio::{sync::broadcast::Sender, task::JoinHandle};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::{
-    client::PublishErrorKind, Client, Error, HeaderMap, Message, PublishError, Subscriber,
+    client::PublishErrorKind, Client, Error, HeaderMap, Message, PublishError, Subject, Subscriber,
 };
 
 use self::endpoint::Endpoint;
@@ -386,20 +386,19 @@ impl Service {
                     tokio::select! {
                         Some(ping) = pings.next() => {
                             let Some(reply) = ping.reply else { continue };
-                            let pong = serde_json::to_vec(&PingResponse{
+                            let pong = PingResponse {
                                 kind: "io.nats.micro.v1.ping_response".to_string(),
                                 name: info.name.clone(),
                                 id: info.id.clone(),
                                 version: info.version.clone(),
                                 metadata: info.metadata.clone(),
-                            })?;
-                            client.publish(reply, pong.into()).await?;
+                            };
+                            respond_to_verb(&client, Verb::Ping, reply, &pong).await?;
                         },
                         Some(info_request) = infos.next() => {
                             let Some(reply) = info_request.reply else { continue };
                             let info = info_with_endpoints(&info, &endpoints_state);
-                            let info_json = serde_json::to_vec(&info).map(Bytes::from)?;
-                            client.publish(reply, info_json.clone()).await?;
+                            respond_to_verb(&client, Verb::Info, reply, &info).await?;
                         },
                         Some(stats_request) = stats.next() => {
                             let Some(reply) = stats_request.reply else { continue };
@@ -411,8 +410,7 @@ impl Service {
                                 }
                             }
                             let stats = stats_with_endpoints(&info, started, &endpoints_state);
-                            let stats = serde_json::to_vec(&stats)?;
-                            client.publish(reply, stats.into()).await?;
+                            respond_to_verb(&client, Verb::Stats, reply, &stats).await?;
                         },
                         else => break,
                     }
@@ -696,6 +694,26 @@ async fn verb_subscription(
         .subscribe(format!("{SERVICE_API_PREFIX}.{verb}.{name}.{id}"))
         .await?;
     Ok(stream::select_all([verb_all, verb_id, verb_name]).fuse())
+}
+
+/// Answers a discovery request. A response that cannot be sent, for example because it is over the
+/// max payload of the server, is only logged, so that the next request is still answered.
+/// Returns an error once the client is closed, so that the stats handler does not run for all the
+/// requests that are still buffered.
+async fn respond_to_verb<T: Serialize>(
+    client: &Client,
+    verb: Verb,
+    reply: Subject,
+    response: &T,
+) -> Result<(), Error> {
+    let payload = serde_json::to_vec(response)?;
+    match client.publish(reply, payload.into()).await {
+        Err(err) if err.kind() != PublishErrorKind::Send => {
+            warn!("failed to respond to a {verb} request: {err}");
+            Ok(())
+        }
+        result => Ok(result?),
+    }
 }
 
 fn info_with_endpoints(info: &Info, endpoints_state: &Mutex<Endpoints>) -> Info {
@@ -985,6 +1003,23 @@ mod tests {
 
         assert_eq!(new_group.prefix, "test.v1.");
         assert_eq!(new_group.queue_group, "custom_queue");
+    }
+
+    #[tokio::test]
+    async fn test_respond_to_verb_ends_with_client() {
+        let server = nats_server::run_basic_server();
+        let client = crate::connect(server.client_url()).await.unwrap();
+        let respond = || respond_to_verb(&client, Verb::Ping, "reply".into(), &"pong");
+
+        respond().await.unwrap();
+        client.drain().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while respond().await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a closed client was not reported");
     }
 
     #[tokio::test]

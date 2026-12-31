@@ -913,6 +913,33 @@ mod service {
     }
 
     #[tokio::test]
+    async fn failed_discovery_reply() {
+        let server = nats_server::run_server("tests/configs/max_payload.conf");
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+
+        // The first STATS response does not fit in the max payload of the server.
+        let mut data = Some("a".repeat(200 * 1024));
+        let service = client
+            .service_builder()
+            .stats_handler(move |_, _| serde_json::json!(data.take()))
+            .start("orders", "1.0.0")
+            .await
+            .unwrap();
+        let _endpoint = service.endpoint("add").await.unwrap();
+
+        client
+            .publish_with_reply("$SRV.STATS.orders", client.new_inbox(), "".into())
+            .await
+            .unwrap();
+
+        // The service still answers every kind of discovery request. STATS goes first, since it
+        // is answered only after the failed one.
+        for subject in ["$SRV.STATS.orders", "$SRV.PING.orders", "$SRV.INFO.orders"] {
+            client.request(subject, "".into()).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn stop_without_endpoints() {
         let server = nats_server::run_basic_server();
         let client = async_nats::connect(server.client_url()).await.unwrap();
