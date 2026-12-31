@@ -972,6 +972,98 @@ mod service {
     }
 
     #[tokio::test]
+    async fn config_queue_group() {
+        let (_server, client, _service) = orders().await;
+        for (queue_group, expected) in [(None, "q"), (Some("custom".to_string()), "custom")] {
+            let service = client
+                .add_service(service::Config {
+                    name: "config".to_string(),
+                    version: "1.0.0".to_string(),
+                    description: None,
+                    stats_handler: None,
+                    metadata: None,
+                    queue_group,
+                })
+                .await
+                .unwrap();
+            let _endpoint = service.endpoint("add").await.unwrap();
+            assert_eq!(expected, service.info().await.endpoints[0].queue_group);
+        }
+    }
+
+    #[tokio::test]
+    async fn no_queue_group() {
+        let server = nats_server::run_basic_server();
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+
+        let mut instances = Vec::new();
+        for _ in 0..2 {
+            let service = client
+                .service_builder()
+                .queue_group("replaced")
+                .no_queue_group()
+                .start("orders", "1.0.0")
+                .await
+                .unwrap();
+            let custom = service.group_with_queue_group("custom", "group");
+            let none = custom.group("none").no_queue_group();
+
+            let mut endpoints = Vec::new();
+            for (builder, subject) in [
+                (service.endpoint_builder(), "all"),
+                (service.group("inherited").endpoint_builder(), "all"),
+                (service.endpoint_builder().queue_group("own"), "one"),
+                (custom.endpoint_builder(), "one"),
+                (custom.group("inherited").endpoint_builder(), "one"),
+                (custom.endpoint_builder().no_queue_group(), "all"),
+                (none.endpoint_builder(), "all"),
+                (none.group("inherited").endpoint_builder(), "all"),
+                (
+                    none.endpoint_builder().no_queue_group().queue_group("own"),
+                    "one",
+                ),
+            ] {
+                endpoints.push(builder.add(subject).await.unwrap());
+            }
+            instances.push((service, endpoints));
+        }
+
+        // The queue group of each endpoint, and how many of the two instances get a request.
+        let expected = [
+            ("all", "", 2),
+            ("inherited.all", "", 2),
+            ("one", "own", 1),
+            ("custom.one", "group", 1),
+            ("custom.inherited.one", "group", 1),
+            ("custom.all", "", 2),
+            ("custom.none.all", "", 2),
+            ("custom.none.inherited.all", "", 2),
+            ("custom.none.one", "own", 1),
+        ];
+        for (subject, ..) in expected {
+            client.publish(subject, "".into()).await.unwrap();
+        }
+        // Once these are answered, the endpoints have received the requests above.
+        let mut responses: Vec<serde_json::Value> = Vec::new();
+        for verb in ["INFO", "STATS"] {
+            let subject = format!("$SRV.{verb}.orders");
+            let response = client.request(subject, "".into()).await.unwrap();
+            responses.push(serde_json::from_slice(&response.payload).unwrap());
+        }
+        for (index, (subject, queue_group, receivers)) in expected.into_iter().enumerate() {
+            for response in &responses {
+                let reported = &response["endpoints"][index]["queue_group"];
+                assert_eq!(reported, queue_group, "{subject}");
+            }
+            let received = instances
+                .iter_mut()
+                .filter_map(|(_, endpoints)| endpoints[index].next().now_or_never().flatten())
+                .count();
+            assert_eq!(received, receivers, "{subject}");
+        }
+    }
+
+    #[tokio::test]
     async fn info() {
         let server = nats_server::run_basic_server();
         let client = async_nats::connect(server.client_url()).await.unwrap();
