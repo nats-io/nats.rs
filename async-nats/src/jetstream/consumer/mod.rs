@@ -15,9 +15,11 @@
 
 pub mod pull;
 pub mod push;
-#[cfg(feature = "server_2_10")]
+#[cfg(any(feature = "server_2_10", feature = "server_2_11"))]
 use std::collections::HashMap;
 use std::pin::Pin;
+#[cfg(feature = "server_2_11")]
+use std::sync::{Arc, Mutex};
 use std::task;
 use std::time::Duration;
 
@@ -40,12 +42,56 @@ pub trait IntoConsumerConfig {
     fn into_consumer_config(self) -> Config;
 }
 
+#[cfg(feature = "server_2_11")]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PinIds {
+    inner: Arc<Mutex<PinIdsInner>>,
+}
+
+#[cfg(feature = "server_2_11")]
+#[derive(Debug, Default)]
+struct PinIdsInner {
+    next_generation: u64,
+    by_group: HashMap<String, (u64, String)>,
+}
+
+#[cfg(feature = "server_2_11")]
+impl PinIds {
+    pub(crate) fn take(&self, group: &str) -> Option<(u64, String)> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .by_group
+            .remove(group)
+    }
+
+    pub(crate) fn next_generation(&self) -> u64 {
+        let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        inner.next_generation += 1;
+        inner.next_generation
+    }
+
+    pub(crate) fn return_pin(&self, group: &str, generation: u64, pin_id: String) {
+        let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        match inner.by_group.get(group) {
+            Some((existing_gen, _)) if *existing_gen >= generation => {}
+            _ => {
+                inner
+                    .by_group
+                    .insert(group.to_owned(), (generation, pin_id));
+            }
+        }
+    }
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct Consumer<T: IntoConsumerConfig> {
     pub(crate) context: Context,
     pub(crate) config: T,
     pub(crate) info: Info,
+    #[cfg(feature = "server_2_11")]
+    pub(crate) pin_ids: PinIds,
 }
 
 impl<T: IntoConsumerConfig> Consumer<T> {
@@ -54,6 +100,8 @@ impl<T: IntoConsumerConfig> Consumer<T> {
             config,
             info,
             context,
+            #[cfg(feature = "server_2_11")]
+            pin_ids: PinIds::default(),
         }
     }
 }
@@ -484,7 +532,8 @@ pub enum PriorityPolicy {
     /// Pull with `stream().group(..).messages()`. Each pull stream is its own client and keeps
     /// the pin it receives. Keep the pull expiry well below [`Config::priority_timeout`], or the
     /// pin is lost between pulls. A new pull stream starts on standby until the pin of a previous
-    /// one expires or is released.
+    /// one expires or is released, unless a previous stream on the same [`Consumer`] was dropped
+    /// and returned its pin.
     ///
     /// `fetch()`, `batch()` and `sequence()` return [`BatchErrorKind::PinnedClient`] for this
     /// policy: a one-shot pull could take a pin it never renews and keep every other client on
@@ -701,4 +750,51 @@ fn poll_missed_heartbeat(
         *timer = None;
     }
     missed
+}
+
+#[cfg(all(test, feature = "server_2_11"))]
+mod tests {
+    use super::PinIds;
+
+    #[test]
+    fn pin_ids_take_gives_pin_to_one_stream_and_shares_across_clones() {
+        let pins = PinIds::default();
+        let cloned = pins.clone();
+
+        let generation = pins.next_generation();
+        pins.return_pin("A", generation, "pin-1".to_owned());
+
+        assert_eq!(cloned.take("A"), Some((generation, "pin-1".to_owned())));
+        assert_eq!(pins.take("A"), None);
+    }
+
+    #[test]
+    fn pin_ids_isolates_groups() {
+        let pins = PinIds::default();
+        let gen_a = pins.next_generation();
+        let gen_b = pins.next_generation();
+
+        pins.return_pin("A", gen_a, "pin-a".to_owned());
+        pins.return_pin("B", gen_b, "pin-b".to_owned());
+
+        assert_eq!(pins.take("B"), Some((gen_b, "pin-b".to_owned())));
+        assert_eq!(pins.take("A"), Some((gen_a, "pin-a".to_owned())));
+    }
+
+    #[test]
+    fn pin_ids_prefers_newer_generation_over_stale_drop() {
+        let pins = PinIds::default();
+        let old_gen = pins.next_generation();
+        let new_gen = pins.next_generation();
+
+        // Older stream drops first, newer stream replaces the expired pin.
+        pins.return_pin("A", old_gen, "old-pin".to_owned());
+        pins.return_pin("A", new_gen, "new-pin".to_owned());
+        assert_eq!(pins.take("A"), Some((new_gen, "new-pin".to_owned())));
+
+        // Newer stream drops first, stale stream dropping later does not overwrite it.
+        pins.return_pin("A", new_gen, "new-pin".to_owned());
+        pins.return_pin("A", old_gen, "old-pin".to_owned());
+        assert_eq!(pins.take("A"), Some((new_gen, "new-pin".to_owned())));
+    }
 }
