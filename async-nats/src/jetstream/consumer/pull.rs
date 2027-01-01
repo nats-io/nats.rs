@@ -902,7 +902,17 @@ impl futures_util::Stream for Ordered {
 struct StreamPin {
     sender: tokio::sync::watch::Sender<Option<String>>,
     generation: u64,
+    group: Option<String>,
     consumer_pins: super::PinIds,
+}
+
+#[cfg(feature = "server_2_11")]
+impl Drop for StreamPin {
+    fn drop(&mut self) {
+        if let (Some(group), Some(pin)) = (&self.group, self.sender.borrow().clone()) {
+            self.consumer_pins.return_pin(group, self.generation, pin);
+        }
+    }
 }
 
 pub struct Stream {
@@ -921,6 +931,8 @@ pub struct Stream {
     /// Set only for [PriorityPolicy::PinnedClient] consumers, so a `Nats-Pin-Id` header stored
     /// in a message of any other consumer is never sent back. The channel holds `None` while the
     /// stream has no pin.
+    // Declared after `subscriber` so `Subscriber::drop` enqueues `UNSUB` for the old inbox
+    // before `StreamPin::drop` returns the pin to `Consumer`.
     #[cfg(feature = "server_2_11")]
     pin_id: Option<StreamPin>,
 }
@@ -928,14 +940,6 @@ pub struct Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         self.task_handle.abort();
-        #[cfg(feature = "server_2_11")]
-        if let (Some(pin_id), Some(group)) = (&self.pin_id, &self.batch_config.group) {
-            if let Some(pin) = pin_id.sender.borrow().clone() {
-                pin_id
-                    .consumer_pins
-                    .return_pin(group, pin_id.generation, pin);
-            }
-        }
     }
 }
 
@@ -1059,6 +1063,15 @@ impl Stream {
             }
         });
 
+        #[cfg(feature = "server_2_11")]
+        let pin_id =
+            (consumer.config.priority_policy == PriorityPolicy::PinnedClient).then(|| StreamPin {
+                sender: pin_id_tx,
+                generation: initial_generation,
+                group: batch_config.group.clone(),
+                consumer_pins: consumer.pin_ids.clone(),
+            });
+
         Ok(Stream {
             task_handle,
             request_result_rx,
@@ -1073,13 +1086,7 @@ impl Stream {
             heartbeat_timeout: None,
             started: Some(started_tx),
             #[cfg(feature = "server_2_11")]
-            pin_id: (consumer.config.priority_policy == PriorityPolicy::PinnedClient).then(|| {
-                StreamPin {
-                    sender: pin_id_tx,
-                    generation: initial_generation,
-                    consumer_pins: consumer.pin_ids.clone(),
-                }
-            }),
+            pin_id,
         })
     }
 }

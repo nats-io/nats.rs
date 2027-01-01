@@ -299,6 +299,54 @@ async fn recreated_stream_on_same_consumer_receives_within_priority_timeout() {
 }
 
 #[tokio::test]
+async fn recreated_stream_receives_all_messages_when_dropped_mid_batch() {
+    let (_server, js, stream) = setup().await;
+    let consumer: PullConsumer = stream.get_consumer("pinned").await.unwrap();
+    publish_events(&js, 1).await;
+    let mut first = consumer
+        .stream()
+        .group("A")
+        .max_messages_per_batch(200)
+        .expires(Duration::from_secs(2))
+        .messages()
+        .await
+        .unwrap();
+    let pin_id = read_pin_id(&take_messages(&mut first, 1).await[0]);
+    drop(first);
+
+    let mut second = consumer
+        .stream()
+        .group("A")
+        .max_messages_per_batch(200)
+        .expires(Duration::from_secs(2))
+        .messages()
+        .await
+        .unwrap();
+    for i in 0..20 {
+        js.publish("events", format!("msg-{i}").into())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+    }
+
+    let received = tokio::time::timeout(
+        Duration::from_millis(1500),
+        second.by_ref().take(20).try_collect::<Vec<_>>(),
+    )
+    .await
+    .expect("timed out waiting for replacement stream messages")
+    .unwrap();
+    let payloads: Vec<String> = received
+        .iter()
+        .map(|msg| String::from_utf8(msg.payload.to_vec()).unwrap())
+        .collect();
+    let expected: Vec<String> = (0..20).map(|i| format!("msg-{i}")).collect();
+    assert_eq!(payloads, expected);
+    assert_eq!(read_pin_id(&received[0]), pin_id);
+}
+
+#[tokio::test]
 async fn recreated_stream_on_cloned_consumer_sends_returned_pin_on_first_pull() {
     let (_server, js, stream) = setup().await;
     let consumer: PullConsumer = stream.get_consumer("pinned").await.unwrap();
