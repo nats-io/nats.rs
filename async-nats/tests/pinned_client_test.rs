@@ -279,6 +279,156 @@ async fn standby_stream_takes_over_after_unpin() {
 }
 
 #[tokio::test]
+async fn recreated_stream_on_same_consumer_receives_within_priority_timeout() {
+    let (_server, js, stream) = setup().await;
+    let consumer: PullConsumer = stream.get_consumer("pinned").await.unwrap();
+    publish_events(&js, 1).await;
+    let mut first = open_group_stream(&consumer).await;
+    let pin_id = read_pin_id(&take_messages(&mut first, 1).await[0]);
+    drop(first);
+
+    let mut second = open_group_stream(&consumer).await;
+    publish_events(&js, 1).await;
+
+    let message = tokio::time::timeout(Duration::from_millis(1500), second.next())
+        .await
+        .expect("no message within half the priority_timeout")
+        .unwrap()
+        .unwrap();
+    assert_eq!(read_pin_id(&message), pin_id);
+}
+
+#[tokio::test]
+async fn recreated_stream_on_cloned_consumer_sends_returned_pin_on_first_pull() {
+    let (_server, js, stream) = setup().await;
+    let consumer: PullConsumer = stream.get_consumer("pinned").await.unwrap();
+    let cloned = consumer.clone();
+    publish_events(&js, 1).await;
+    let mut first = open_group_stream(&consumer).await;
+    let pin_id = read_pin_id(&take_messages(&mut first, 1).await[0]);
+    drop(first);
+
+    let pulls = subscribe_to_pulls(&js, "pinned").await;
+    let mut second = open_group_stream(&cloned).await;
+
+    let id = read_first_pull_id(pulls, &mut second).await;
+    assert_eq!(id, pin_id.as_str());
+}
+
+#[tokio::test]
+async fn concurrent_streams_on_cloned_consumer_keep_one_pinned_and_one_on_standby() {
+    let (_server, js, stream) = setup().await;
+    let consumer: PullConsumer = stream.get_consumer("pinned").await.unwrap();
+    let cloned = consumer.clone();
+    publish_events(&js, 1).await;
+    let mut initial = open_group_stream(&consumer).await;
+    let pin_id = read_pin_id(&take_messages(&mut initial, 1).await[0]);
+    drop(initial);
+
+    let mut pinned = open_group_stream(&consumer).await;
+    let standby = open_group_stream(&cloned).await;
+    let (stop_standby, standby_stopped) = tokio::sync::oneshot::channel::<()>();
+    let standby_items = tokio::spawn(standby.take_until(standby_stopped).count());
+    poll_idle_for(&mut pinned, Duration::from_secs(4)).await;
+
+    publish_events(&js, 10).await;
+    let received = take_messages(&mut pinned, 10).await;
+    stop_standby.send(()).unwrap();
+
+    assert_eq!(standby_items.await.unwrap(), 0);
+    assert_eq!(read_pin_id(&received[0]), pin_id);
+}
+
+#[tokio::test]
+async fn recreated_stream_recovers_from_stale_pin_after_unpin() {
+    let (_server, js, stream) = setup().await;
+    let consumer: PullConsumer = stream.get_consumer("pinned").await.unwrap();
+    publish_events(&js, 1).await;
+    let mut first = open_group_stream(&consumer).await;
+    let old_pin = read_pin_id(&take_messages(&mut first, 1).await[0]);
+    drop(first);
+
+    stream.unpin_consumer("pinned", "A").await.unwrap();
+    let mut pulls = subscribe_to_pulls(&js, "pinned").await;
+    let mut second = open_group_stream(&consumer).await;
+    publish_events(&js, 1).await;
+
+    let message = tokio::time::timeout(Duration::from_millis(1500), second.next())
+        .await
+        .expect("no message within half the priority_timeout")
+        .unwrap()
+        .unwrap();
+    let first_pull_id =
+        serde_json::from_slice::<serde_json::Value>(&pulls.next().await.unwrap().payload).unwrap()
+            ["id"]
+            .clone();
+    assert_eq!(first_pull_id, old_pin.as_str());
+    let second_pull_id =
+        serde_json::from_slice::<serde_json::Value>(&pulls.next().await.unwrap().payload).unwrap()
+            ["id"]
+            .clone();
+    assert_eq!(second_pull_id, serde_json::Value::Null);
+
+    let new_pin = read_pin_id(&message);
+    assert_ne!(new_pin, old_pin);
+    let id = read_first_pull_id(pulls, &mut second).await;
+    assert_eq!(id, new_pin.as_str());
+}
+
+#[tokio::test]
+async fn recreated_stream_isolates_pins_across_priority_groups() {
+    let (_server, js, stream) = setup().await;
+    let consumer: PullConsumer = stream
+        .create_consumer(pull::Config {
+            durable_name: Some("multi-group".into()),
+            ack_policy: AckPolicy::None,
+            priority_policy: PriorityPolicy::PinnedClient,
+            priority_groups: vec!["A".into(), "B".into()],
+            priority_timeout: Duration::from_secs(3),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    publish_events(&js, 1).await;
+    let mut group_a = consumer
+        .stream()
+        .group("A")
+        .expires(Duration::from_millis(500))
+        .messages()
+        .await
+        .unwrap();
+    let pin_a = read_pin_id(&take_messages(&mut group_a, 1).await[0]);
+    drop(group_a);
+
+    let pulls = subscribe_to_pulls(&js, "multi-group").await;
+    let mut group_b = consumer
+        .stream()
+        .group("B")
+        .expires(Duration::from_millis(500))
+        .messages()
+        .await
+        .unwrap();
+    let first_b_pull = read_first_pull_id(pulls, &mut group_b).await;
+    assert_eq!(first_b_pull, serde_json::Value::Null);
+    drop(group_b);
+
+    let mut group_a_again = consumer
+        .stream()
+        .group("A")
+        .expires(Duration::from_millis(500))
+        .messages()
+        .await
+        .unwrap();
+    publish_events(&js, 1).await;
+    let message = tokio::time::timeout(Duration::from_millis(1500), group_a_again.next())
+        .await
+        .expect("no message within half the priority_timeout")
+        .unwrap()
+        .unwrap();
+    assert_eq!(read_pin_id(&message), pin_a);
+}
+
+#[tokio::test]
 async fn stream_of_unpinned_consumer_ignores_stored_pin_id() {
     let (_server, js, stream) = setup().await;
     let consumer: PullConsumer = stream

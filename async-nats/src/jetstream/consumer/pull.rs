@@ -553,11 +553,11 @@ impl Consumer<OrderedConfig> {
     /// # }
     /// ```
     pub async fn messages(self) -> Result<Ordered, StreamError> {
-        let config = Consumer {
-            config: self.config.clone().into(),
-            context: self.context.clone(),
-            info: self.info.clone(),
-        };
+        let config = Consumer::new(
+            self.config.clone().into(),
+            self.info.clone(),
+            self.context.clone(),
+        );
         let stream = Stream::stream(ordered_batch_config(&self.info), &config).await?;
 
         Ok(Ordered {
@@ -898,6 +898,13 @@ impl futures_util::Stream for Ordered {
     }
 }
 
+#[cfg(feature = "server_2_11")]
+struct StreamPin {
+    sender: tokio::sync::watch::Sender<Option<String>>,
+    generation: u64,
+    consumer_pins: super::PinIds,
+}
+
 pub struct Stream {
     pending_messages: usize,
     pending_bytes: usize,
@@ -915,12 +922,20 @@ pub struct Stream {
     /// in a message of any other consumer is never sent back. The channel holds `None` while the
     /// stream has no pin.
     #[cfg(feature = "server_2_11")]
-    pin_id: Option<tokio::sync::watch::Sender<Option<String>>>,
+    pin_id: Option<StreamPin>,
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
         self.task_handle.abort();
+        #[cfg(feature = "server_2_11")]
+        if let (Some(pin_id), Some(group)) = (&self.pin_id, &self.batch_config.group) {
+            if let Some(pin) = pin_id.sender.borrow().clone() {
+                pin_id
+                    .consumer_pins
+                    .return_pin(group, pin_id.generation, pin);
+            }
+        }
     }
 }
 
@@ -951,7 +966,18 @@ impl Stream {
         let (request_tx, mut request_rx) = tokio::sync::watch::channel(());
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         #[cfg(feature = "server_2_11")]
-        let (pin_id_tx, pin_id_rx) = tokio::sync::watch::channel(None);
+        let (initial_pin, initial_generation) =
+            if consumer.config.priority_policy == PriorityPolicy::PinnedClient {
+                batch_config
+                    .group
+                    .as_deref()
+                    .and_then(|group| consumer.pin_ids.take(group))
+                    .map_or((None, 0), |(generation, pin)| (Some(pin), generation))
+            } else {
+                (None, 0)
+            };
+        #[cfg(feature = "server_2_11")]
+        let (pin_id_tx, pin_id_rx) = tokio::sync::watch::channel(initial_pin);
         let task_handle = tokio::task::spawn({
             let batch = batch_config.clone();
             let consumer = consumer.clone();
@@ -1047,8 +1073,13 @@ impl Stream {
             heartbeat_timeout: None,
             started: Some(started_tx),
             #[cfg(feature = "server_2_11")]
-            pin_id: (consumer.config.priority_policy == PriorityPolicy::PinnedClient)
-                .then_some(pin_id_tx),
+            pin_id: (consumer.config.priority_policy == PriorityPolicy::PinnedClient).then(|| {
+                StreamPin {
+                    sender: pin_id_tx,
+                    generation: initial_generation,
+                    consumer_pins: consumer.pin_ids.clone(),
+                }
+            }),
         })
     }
 }
@@ -1216,9 +1247,10 @@ impl futures_util::Stream for Stream {
                                 debug!("received status message: {:?}", message);
                                 #[cfg(feature = "server_2_11")]
                                 if let (Some(StatusCode::PIN_ID_MISMATCH), Some(pin_id)) =
-                                    (message.status, &self.pin_id)
+                                    (message.status, &mut self.pin_id)
                                 {
-                                    pin_id.send_replace(None);
+                                    pin_id.sender.send_replace(None);
+                                    pin_id.generation = 0;
                                 }
                                 // If consumer has been deleted, error and shutdown the iterator.
                                 if message.description.as_deref() == Some("Consumer Deleted") {
@@ -1290,18 +1322,21 @@ impl futures_util::Stream for Stream {
                                 // A published `Nats-Pin-Id` can precede the server's.
                                 #[cfg(feature = "server_2_11")]
                                 if let (Some(pin_id), Some(id)) = (
-                                    &self.pin_id,
+                                    &mut self.pin_id,
                                     message.headers.as_ref().and_then(|headers| {
                                         headers.get_last(crate::header::NATS_PIN_ID)
                                     }),
                                 ) {
-                                    pin_id.send_if_modified(|pin_id| {
-                                        if pin_id.as_deref() == Some(id.as_str()) {
+                                    let changed = pin_id.sender.send_if_modified(|current| {
+                                        if current.as_deref() == Some(id.as_str()) {
                                             return false;
                                         }
-                                        *pin_id = Some(id.as_str().to_owned());
+                                        *current = Some(id.as_str().to_owned());
                                         true
                                     });
+                                    if changed {
+                                        pin_id.generation = pin_id.consumer_pins.next_generation();
+                                    }
                                 }
                                 self.pending_messages = self.pending_messages.saturating_sub(1);
                                 self.pending_bytes =
@@ -2981,11 +3016,7 @@ async fn recreate_consumer_stream(
         })?;
 
     let batch_config = ordered_batch_config(&consumer.info);
-    let config = Consumer {
-        config: config.clone().into(),
-        context: context.clone(),
-        info: consumer.info,
-    };
+    let config = Consumer::new(config.clone().into(), consumer.info, context.clone());
 
     trace!("create iterator");
     let stream = tokio::time::timeout(
